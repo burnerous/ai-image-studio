@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { access, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,32 @@ async function isolatedTarget() {
 
 function deploy(target: string) {
   return run(process.execPath, [deployScript, `--target=${target}`], { cwd: tmpdir(), timeout: 15_000 });
+}
+
+function simulateBusyRename(target: string, path: string, code: string, extraShim = '') {
+  const shim = 'data:text/javascript,' + encodeURIComponent(`
+    import fs from 'node:fs/promises';
+    import { dirname } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const busyPath = ${JSON.stringify(path)};
+    const busy = () => Object.assign(new Error('Simulated file lock'), { code: ${JSON.stringify(code)} });
+    const rename = fs.rename;
+    fs.rename = async (source, destination) => {
+      if (source === busyPath) throw busy();
+      return rename(source, destination);
+    };
+    ${extraShim}
+    syncBuiltinESMExports();
+  `);
+  return run(process.execPath, ['--import', shim, deployScript, `--target=${target}`], { cwd: tmpdir(), timeout: 15_000 });
+}
+
+async function directoryContents(path: string) {
+  const entries = await readdir(path, { recursive: true });
+  return Promise.all(entries.sort().map(async (name) => {
+    const entry = join(path, name);
+    return [name, (await lstat(entry)).isDirectory() ? null : await readFile(entry)];
+  }));
 }
 
 it('validates supported Node releases, and reports the detected version before rejecting an unsupported release', async () => {
@@ -164,29 +190,111 @@ it('deploys via setup and runs the relocated MCP bundle with its own app, covers
   }
 }, 20_000);
 
-it.each(['EPERM', 'EBUSY'])('rolls back moved entries and preserves the busy target on %s', async (code) => {
+it('hot-updates a watched directory in place, adding, replacing and removing entries', async () => {
+  const target = await isolatedTarget();
+  await deploy(target);
+  const expected = await directoryContents(join(target, 'dist'));
+  const dist = join(await realpath(target), 'dist');
+  const app = join(dist, 'ui', 'app.html');
+  await rm(join(dist, 'server', 'index.js'));
+  await rmdir(join(dist, 'server'));
+  await writeFile(join(dist, 'server'), 'previous file instead of a directory');
+  await writeFile(app, 'previous app');
+  await mkdir(join(dist, 'ui', 'old'));
+  await writeFile(join(dist, 'ui', 'old', 'stale.txt'), 'stale');
+
+  await expect(simulateBusyRename(target, dist, 'EPERM')).resolves.toMatchObject({ stdout: expect.stringContaining('Deployed AI Image Studio') });
+  expect(await directoryContents(dist)).toEqual(expected);
+  await expect(access(join(target, '.ai-image-studio-deploy'))).rejects.toMatchObject({ code: 'ENOENT' });
+}, 20_000);
+
+it.each([
+  ['EPERM', 'cp'],
+  ['EBUSY', 'rm'],
+] as const)('restores partially synced and previously renamed directories after %s during %s', async (code, operation) => {
+  const target = await isolatedTarget();
+  await deploy(target);
+  const workflows = join(await realpath(target), 'workflows');
+  const dist = join(target, 'dist');
+  await writeFile(join(dist, 'ui', 'app.html'), 'previous app');
+  await writeFile(join(workflows, 'generic_t2i_api.json'), 'previous workflow');
+  await rm(join(workflows, 'krea2_standard_api.json'));
+  await Promise.all(['old-a.json', 'old-b.json'].map((name) => writeFile(join(workflows, name), name)));
+  const before = await directoryContents(workflows);
+  const beforeDist = await directoryContents(dist);
+
+  const extraShim = operation === 'cp' ? `
+    const copy = fs.cp;
+    let copies = 0;
+    fs.cp = async (source, destination, options) => {
+      if (dirname(destination) === busyPath && source.includes('staged') && ++copies === 2) {
+        await fs.writeFile(destination, 'partial copy');
+        throw busy();
+      }
+      return copy(source, destination, options);
+    };
+  ` : `
+    const remove = fs.rm;
+    let removals = 0;
+    fs.rm = async (path, options) => {
+      if (dirname(path) === busyPath && ++removals === 2) throw busy();
+      return remove(path, options);
+    };
+  `;
+  await expect(simulateBusyRename(target, workflows, code, extraShim)).rejects.toMatchObject({
+    code: 1, stderr: expect.stringMatching(new RegExp(
+      `Cannot update a busy deployment file \\(${code}\\): .+\\. Close or disable AI Image Studio in Antigravity before redeploying\\.`,
+    )),
+  });
+  expect(await directoryContents(workflows)).toEqual(before);
+  expect(await directoryContents(dist)).toEqual(beforeDist);
+  await expect(access(join(target, '.ai-image-studio-deploy'))).rejects.toMatchObject({ code: 'ENOENT' });
+}, 20_000);
+
+it.each([false, true])('handles a persistent file lock during rollback (partial write: %s)', async (partialWrite) => {
+  const target = await isolatedTarget();
+  await deploy(target);
+  const workflows = join(await realpath(target), 'workflows');
+  const locked = join(workflows, 'generic_t2i_api.json');
+  const stale = join(workflows, 'obsolete.json');
+  const app = join(target, 'dist', 'ui', 'app.html');
+  await Promise.all([writeFile(locked, 'old workflow'), writeFile(stale, 'old extra workflow'), writeFile(app, 'old app')]);
+  const lockDir = join(target, '.ai-image-studio-deploy');
+  const extraShim = `
+    const locked = ${JSON.stringify(locked)};
+    const copy = fs.cp;
+    fs.cp = async (source, destination, options) => {
+      if (destination === locked) {
+        if (${partialWrite} && source.includes('staged')) await fs.writeFile(destination, 'partial copy');
+        throw busy();
+      }
+      return copy(source, destination, options);
+    };
+  `;
+  const redeploy = simulateBusyRename(target, workflows, 'EBUSY', extraShim);
+  if (partialWrite) {
+    await expect(redeploy).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Rollback incomplete. Recovery files at') });
+    expect(await readFile(join(lockDir, 'previous', 'workflows', 'generic_t2i_api.json'), 'utf8')).toBe('old workflow');
+  } else {
+    await expect(redeploy).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Cannot update a busy deployment file (EBUSY)') });
+    expect(await readFile(locked, 'utf8')).toBe('old workflow');
+    expect(await readFile(stale, 'utf8')).toBe('old extra workflow');
+    await expect(access(lockDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  }
+  expect(await readFile(app, 'utf8')).toBe('old app');
+}, 20_000);
+
+it.each(['EPERM', 'EBUSY'])('rolls back moved entries without syncing a managed file on %s', async (code) => {
   const target = await isolatedTarget();
   await deploy(target);
   const app = join(target, 'dist', 'ui', 'app.html');
-  const workflow = join(target, 'workflows', 'generic_t2i_api.json');
-  await Promise.all([writeFile(app, 'previous app'), writeFile(workflow, 'previous workflow')]);
-
-  const busyPath = join(await realpath(target), 'workflows');
-  const shim = 'data:text/javascript,' + encodeURIComponent(`
-    import fs from 'node:fs/promises';
-    import { syncBuiltinESMExports } from 'node:module';
-    const rename = fs.rename;
-    fs.rename = async (source, destination) => {
-      if (source === ${JSON.stringify(busyPath)}) throw Object.assign(new Error('Simulated file lock'), { code: ${JSON.stringify(code)} });
-      return rename(source, destination);
-    };
-    syncBuiltinESMExports();
-  `);
-  await expect(run(process.execPath, ['--import', shim, deployScript, `--target=${target}`])).rejects.toMatchObject({
+  const manifest = join(await realpath(target), 'plugin.json');
+  await Promise.all([writeFile(app, 'previous app'), writeFile(manifest, 'previous plugin manifest')]);
+  await expect(simulateBusyRename(target, manifest, code)).rejects.toMatchObject({
     code: 1, stderr: expect.stringContaining('Close or disable AI Image Studio in Antigravity before redeploying.'),
   });
   expect(await readFile(app, 'utf8')).toBe('previous app');
-  expect(await readFile(workflow, 'utf8')).toBe('previous workflow');
+  expect(await readFile(manifest, 'utf8')).toBe('previous plugin manifest');
   await expect(access(join(target, '.ai-image-studio-deploy'))).rejects.toMatchObject({ code: 'ENOENT' });
 }, 20_000);
 

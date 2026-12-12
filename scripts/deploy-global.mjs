@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -171,13 +171,61 @@ async function packagesMatch(targetModules, packages) {
   return true;
 }
 
-async function renameManaged(source, destination) {
+function isBusy(error) {
+  return error.code === 'EPERM' || error.code === 'EBUSY';
+}
+
+function busyFile(error, path) {
+  return new Error(`Cannot update a busy deployment file (${error.code}): ${path}. Close or disable AI Image Studio in Antigravity before redeploying.`,
+    { cause: error });
+}
+
+async function updateFile(path, operation) {
   try {
-    await rename(source, destination);
+    return await operation();
   } catch (error) {
-    if (error.code !== 'EPERM' && error.code !== 'EBUSY') throw error;
-    throw new Error(`Cannot move a busy deployment file (${error.code}): ${source}. Close or disable AI Image Studio in Antigravity before redeploying.`,
-      { cause: error });
+    if (isBusy(error)) throw busyFile(error, error.path ?? path);
+    throw error;
+  }
+}
+
+function sameKind(source, target) {
+  return source.isDirectory() === target.isDirectory() && source.isSymbolicLink() === target.isSymbolicLink();
+}
+
+async function unchangedFile(source, target, entry) {
+  if (entry.isSymbolicLink()) return await readlink(source) === await readlink(target);
+  if (!entry.isFile()) return false;
+  const [original, current] = await Promise.all([lstat(source), lstat(target)]);
+  return original.size === current.size && original.mode === current.mode
+    && (await readFile(source)).equals(await readFile(target));
+}
+
+async function syncDirectory(sourceDir, targetDir, skipUnchanged = false) {
+  const sourceEntries = await updateFile(sourceDir, () => readdir(sourceDir, { withFileTypes: true }));
+  const targetEntries = await updateFile(targetDir, () => readdir(targetDir, { withFileTypes: true }));
+  const sourceByName = new Map(sourceEntries.map((entry) => [entry.name, entry]));
+  const targetByName = new Map(targetEntries.map((entry) => [entry.name, entry]));
+  for (const entry of targetEntries) {
+    const source = sourceByName.get(entry.name);
+    if (source && sameKind(source, entry)) continue;
+    const target = join(targetDir, entry.name);
+    await updateFile(target, () => rm(target, { recursive: entry.isDirectory(), force: true }));
+    targetByName.delete(entry.name);
+  }
+
+  for (const entry of sourceEntries) {
+    const source = join(sourceDir, entry.name);
+    const target = join(targetDir, entry.name);
+    const exists = targetByName.has(entry.name);
+    if (entry.isDirectory()) {
+      if (!exists) await updateFile(target, () => mkdir(target));
+      await syncDirectory(source, target, skipUnchanged);
+    } else {
+      if (exists && skipUnchanged && await updateFile(target, () => unchangedFile(source, target, entry))) continue;
+      if (exists && entry.isSymbolicLink()) await updateFile(target, () => rm(target, { force: true }));
+      await updateFile(target, () => cp(source, target, { force: true, verbatimSymlinks: true, preserveTimestamps: true }));
+    }
   }
 }
 
@@ -193,6 +241,7 @@ async function install(target, packages) {
   const backup = join(lock, 'previous');
   const installed = [];
   const previous = [];
+  const syncedInPlace = [];
   let preserveRecovery = false;
   try {
     await stageBundle(stage, packages);
@@ -200,20 +249,41 @@ async function install(target, packages) {
     for (const name of managedEntries) {
       const destination = join(target, name);
       const stagedEntry = join(stage, name);
+      const savedEntry = join(backup, name);
       if (name === 'node_modules' && await packagesMatch(destination, packages)) {
         continue;
       }
       try {
-        await renameManaged(destination, join(backup, name));
+        await rename(destination, savedEntry);
         previous.push(name);
       } catch (error) {
+        if (isBusy(error)) {
+          const [existing, staged] = await Promise.all([
+            updateFile(destination, () => lstat(destination)),
+            updateFile(stagedEntry, () => lstat(stagedEntry)),
+          ]);
+          if (!existing.isDirectory() || !staged.isDirectory()) throw busyFile(error, destination);
+          await updateFile(destination, () => cp(destination, savedEntry, {
+            recursive: true, verbatimSymlinks: true, preserveTimestamps: true,
+          }));
+          syncedInPlace.push(name);
+          await syncDirectory(stagedEntry, destination);
+          continue;
+        }
         if (error.code !== 'ENOENT') throw error;
       }
-      await renameManaged(stagedEntry, destination);
+      await updateFile(destination, () => rename(stagedEntry, destination));
       installed.push(name);
     }
   } catch (error) {
     const recoveryErrors = [];
+    for (const name of syncedInPlace.reverse()) {
+      try {
+        await syncDirectory(join(backup, name), join(target, name), true);
+      } catch (recoveryError) {
+        recoveryErrors.push(recoveryError.message);
+      }
+    }
     for (const [names, from, to] of [[installed, target, stage], [previous, backup, target]]) {
       for (const name of names.reverse()) {
         try {
