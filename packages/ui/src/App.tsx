@@ -1,0 +1,344 @@
+import { CircleAlert, Images, Layers3, Palette, SlidersHorizontal, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SetStateAction } from 'react';
+import { Dialog, ErrorNotice, Field, Tabs } from './components/ui';
+import { createStudioClient, errorText } from './lib/client';
+import type { StudioClient } from './lib/client';
+import type { CharacterEntry, GalleryDetail, Settings, StudioBootstrap, StudioHealth, Style } from './lib/contracts';
+import { attachOrder, isUnsupportedAction, openExternalLink, openOriginalInSidePane, sendBackendAction, sendOrder, useStudioHost } from './lib/host';
+import type { SubmissionResult } from './lib/host';
+import { buildBackendAction, buildOrder, initialOrder } from './lib/order';
+import type { BackendAction, OrderDraft } from './lib/order';
+import { galleryToOrder, galleryToStyle } from './lib/recipes';
+import { ThumbnailQueue } from './lib/thumbnails';
+import { CreateTab } from './tabs/CreateTab';
+import { GalleryTab } from './tabs/GalleryTab';
+import { ManageTab } from './tabs/ManageTab';
+
+const tabs = [
+  { id: 'create', label: '创作下单台', icon: <Palette size={17} aria-hidden="true" /> },
+  { id: 'manage', label: '画风与工作流管理', icon: <SlidersHorizontal size={17} aria-hidden="true" /> },
+  { id: 'gallery', label: '作品画廊', icon: <Images size={17} aria-hidden="true" /> },
+] as const;
+type Tab = typeof tabs[number]['id'];
+type Order = NonNullable<ReturnType<typeof buildOrder>>;
+type StudioHost = ReturnType<typeof useStudioHost>;
+
+interface StudioSnapshot {
+  data: StudioBootstrap;
+  inventoryStale: boolean;
+}
+
+export function applySavedSettings(snapshot: StudioSnapshot, settings: Settings): StudioSnapshot {
+  return {
+    data: { ...snapshot.data, registry: { ...snapshot.data.registry, settings } },
+    inventoryStale: snapshot.inventoryStale || snapshot.data.active_backend.id !== settings.active_backend_id,
+  };
+}
+
+export async function readConfirmedBackend(backendId: string, refreshBootstrap: () => Promise<StudioBootstrap>) {
+  const data = await refreshBootstrap();
+  if (data.registry.settings.active_backend_id !== backendId || data.active_backend.id !== backendId) {
+    throw new Error('活动后端已切换，已取消停止算力。');
+  }
+  return data.active_backend;
+}
+
+export function App() {
+  const [attempt, setAttempt] = useState(0);
+  return <Session key={attempt} reconnect={() => setAttempt((value) => value + 1)} />;
+}
+
+function Session({ reconnect }: { reconnect: () => void }) {
+  const host = useStudioHost();
+  const call = useMemo(() => host.app && createStudioClient(host.app), [host.app]);
+  if (host.isConnected && call) return <Studio host={host} call={call} />;
+  return <div className="shell">
+    <Brand />
+    <main className="shell-main connection">
+      {(host.error || window.parent === window) ? <>
+        <ErrorNotice>{host.error ? errorText(host.error) : '请从 MCP 宿主打开 AI Image Studio。'}</ErrorNotice>
+        {window.parent !== window && <button className="button" onClick={reconnect}>重新连接</button>}
+      </> : <p className="status" role="status">正在连接宿主…</p>}
+    </main>
+  </div>;
+}
+
+function Brand() {
+  return <div className="brand">
+    <span className="brand-icon"><Layers3 size={19} strokeWidth={1.65} aria-hidden="true" /></span>
+    <h1>AI Image Studio</h1>
+  </div>;
+}
+
+function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
+  const [tab, setTab] = useState<Tab>('create');
+  const [snapshot, setSnapshot] = useState<StudioSnapshot>();
+  const latest = useRef<StudioSnapshot | undefined>(undefined);
+  const data = snapshot?.data;
+  const [backendChanging, setBackendChanging] = useState(false);
+  const backendWrites = useRef(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [health, setHealth] = useState<StudioHealth>();
+  const [startupError, setStartupError] = useState('');
+  const [draft, setDraft] = useState<OrderDraft | null>(null);
+  const [styleSeed, setStyleSeed] = useState<Style | null>(null);
+  const [toast, setToast] = useState<{ text: string; error: boolean } | null>(null);
+  const [copyText, setCopyText] = useState<string | null>(null);
+  const queue = useMemo(() => new ThumbnailQueue(call), [call]);
+  const pendingWrite = useRef<Promise<void>>(Promise.resolve());
+  const main = useRef<HTMLElement>(null);
+
+  const notify = useCallback((text: string, error = false) => setToast({ text, error }), []);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), toast.error ? 8000 : 4000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  const publish = useCallback((next: StudioSnapshot) => {
+    latest.current = next;
+    setSnapshot(next);
+  }, []);
+
+  const refreshBootstrap = useCallback(async (signal?: AbortSignal) => {
+    const data = await call('studio_bootstrap', {}, { signal });
+    if (!signal?.aborted) publish({ data, inventoryStale: data.active_backend.id !== data.registry.settings.active_backend_id });
+    return data;
+  }, [call, publish]);
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const results = await Promise.allSettled([
+      refreshBootstrap(signal),
+      call('open_studio', {}, { signal }),
+    ] as const);
+    if (signal?.aborted) return;
+    const [bootstrap, paths] = results;
+    if (bootstrap.status === 'rejected') throw bootstrap.reason;
+    if (paths.status === 'fulfilled') setHealth(paths.value.health);
+    else {
+      setHealth(undefined);
+      notify('未能检查本机目录状态。', true);
+    }
+  }, [call, notify, refreshBootstrap]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refresh(controller.signal).catch((error: unknown) => {
+      if (!controller.signal.aborted) setStartupError(errorText(error));
+    });
+    return () => controller.abort();
+  }, [refresh]);
+
+  const afterPendingWrites = useCallback(<T,>(action: () => Promise<T>) => {
+    const write = pendingWrite.current.then(action);
+    pendingWrite.current = write.then(() => {}, () => {});
+    return write;
+  }, []);
+
+  const persist = useCallback((action: () => Promise<unknown>, message: string) =>
+    afterPendingWrites(async () => {
+      await action();
+      try {
+        await refresh();
+        queue.retryMissing();
+        notify(message);
+      } catch (error) {
+        notify(`${message} 重新读取配置失败：${errorText(error)}`, true);
+      }
+    }), [afterPendingWrites, notify, queue, refresh]);
+
+  async function retryBootstrap() {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await afterPendingWrites(() => refreshBootstrap());
+      notify('已刷新后端状态。');
+    } catch (error) {
+      notify(errorText(error), true);
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function saveSettings(settings: Partial<Settings>) {
+    const changesBackend = settings.active_backend_id !== undefined;
+    if (changesBackend) {
+      backendWrites.current++;
+      setBackendChanging(true);
+    }
+    try {
+      await persist(async () => {
+        const { settings: committed } = await call('studio_update_settings', { settings });
+        if (latest.current) publish(applySavedSettings(latest.current, committed));
+      }, '已保存设置。');
+      if (settings.default_pre_gen_ask !== undefined) {
+        const preGenAsk = settings.default_pre_gen_ask;
+        setDraft((current) => current ? { ...current, preGenAsk } : current);
+      }
+      return true;
+    } catch (error) {
+      notify(errorText(error), true);
+      return false;
+    } finally {
+      if (changesBackend && --backendWrites.current === 0) setBackendChanging(false);
+    }
+  }
+
+  function changeTab(destination: Tab) {
+    if (destination === tab) return;
+    setStyleSeed(null);
+    setTab(destination);
+    main.current?.scrollTo({ top: 0 });
+  }
+
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('已复制。');
+    } catch {
+      setCopyText(text);
+    }
+  }
+
+  async function openLaunchPage(url: string) {
+    const result = await openExternalLink(url, host.app ?? null, host.actions.canOpenLinks);
+    if (result.ok) return;
+    if (result.reason === 'invalid_url') notify('启动页链接需要使用无凭据的 HTTP 或 HTTPS 地址。', true);
+    else await copy(url);
+  }
+
+  async function probeBackend(backendId: string) {
+    try {
+      const result = await call('studio_probe_backend', { backendId });
+      await afterPendingWrites(async () => {
+        const current = latest.current;
+        if (!current || current.data.registry.settings.active_backend_id !== result.backend_id) return;
+        if (result.stale || current.data.active_backend.id !== result.backend_id) {
+          await refreshBootstrap();
+          return;
+        }
+        const { status, summary, updated_at } = result;
+        const previous = current.data.backend_status;
+        if (previous && Date.parse(previous.updated_at) > Date.parse(updated_at)) return;
+        publish({ ...current, data: { ...current.data, backend_status: { status, summary, updated_at, source: 'http_probe' } } });
+      });
+    } catch (error) {
+      notify(errorText(error), true);
+    }
+  }
+
+  async function onBackendAction(backendId: string, action: BackendAction) {
+    try {
+      const backend = action === 'stop'
+        ? await afterPendingWrites(() => readConfirmedBackend(backendId, refreshBootstrap))
+        : latest.current?.data.registry.backends.find(({ id }) => id === backendId);
+      if (!backend?.enabled || backendWrites.current || latest.current?.data.registry.settings.active_backend_id !== backendId) return;
+      const command = buildBackendAction(backend, action);
+      const result = await sendBackendAction(host.app ?? null, command.message, host.actions);
+      if (result === 'unsupported') await copy(command.json);
+      else notify(host.actions.surface === 'global' ? '已发送到新对话。' : '已发送后端指令。');
+    } catch (error) {
+      notify(errorText(error), true);
+    }
+  }
+
+  async function submit(order: Order, attach: boolean, preferNew: boolean): Promise<SubmissionResult> {
+    const current = latest.current;
+    if (!host.app || !current || backendWrites.current || current.inventoryStale
+      || order.payload.studio_order_v1.backend_id !== current.data.registry.settings.active_backend_id) return 'failed';
+    if (attach ? !host.actions.canAttach : !host.actions.canMessage) return 'unsupported';
+    try {
+      if (attach) {
+        await attachOrder(host.app, order, host.actions);
+        notify('已附带下单配置。');
+      } else {
+        await sendOrder(host.app, order.message, host.actions.surface, preferNew);
+        notify(host.actions.surface === 'global' || preferNew ? '已发送到新对话。' : '已发送下单消息。');
+      }
+      return 'sent';
+    } catch (error) {
+      notify(errorText(error), true);
+      return isUnsupportedAction(error) ? 'unsupported' : 'failed';
+    }
+  }
+
+  async function reuse(detail: GalleryDetail, signal: AbortSignal) {
+    if (!data || signal.aborted) return;
+    const library: CharacterEntry[] = [];
+    let scanFailed = false;
+    try {
+      for (let page = 1; !signal.aborted; page++) {
+        const characters = await call('studio_list_characters', {
+          page, pageSize: 200, backendId: data.registry.settings.active_backend_id,
+        }, { signal });
+        library.push(...characters.items);
+        if (!characters.hasMore || characters.items.length === 0) break;
+      }
+    } catch {
+      scanFailed = true;
+    }
+    if (signal.aborted) return;
+    const recipe = galleryToOrder(detail, latest.current?.data.registry ?? data.registry, library);
+    setDraft(recipe.draft);
+    changeTab('create');
+    const missing = [
+      recipe.workflowMissing ? '历史工作流未注册，请选择工作流。' : '',
+      scanFailed ? '读取角色库失败，请检查角色选择。' : recipe.charactersPartial ? '部分角色未匹配，请在下单台补选。' : '',
+    ].filter(Boolean);
+    notify(missing.join(' ') || '已载入作品配方。', missing.length > 0);
+  }
+
+  function saveStyle(detail: GalleryDetail) {
+    if (!data) return;
+    changeTab('manage');
+    setStyleSeed(galleryToStyle(detail, data.registry));
+  }
+
+  async function openOriginal(path: string) {
+    if (!host.app) return;
+    await openOriginalInSidePane(host.app, path);
+  }
+
+  function changeDraft(update: SetStateAction<OrderDraft>) {
+    if (!data) return;
+    const registry = data.registry;
+    setDraft((current) => typeof update === 'function' ? update(current ?? initialOrder(registry)) : update);
+  }
+
+  return <div className="shell">
+    <header className="app-header">
+      <Brand />
+      <Tabs items={tabs} value={tab} onChange={changeTab} label="工作台" prefix="studio" className="main-tabs" />
+    </header>
+    <main ref={main} className="shell-main">
+      <div className="workspace" role="tabpanel" id={`studio-panel-${tab}`} aria-labelledby={`studio-tab-${tab}`}>
+        {!data && (startupError ? <div className="section">
+          <ErrorNotice>{startupError}</ErrorNotice>
+          <button className="button" onClick={() => {
+            setStartupError('');
+            void refresh().catch((error: unknown) => setStartupError(errorText(error)));
+          }}>重试</button>
+        </div> : <p className="status muted" role="status">正在加载工作台…</p>)}
+        {snapshot && tab === 'create' && <CreateTab data={snapshot.data} health={health} draft={draft ?? initialOrder(snapshot.data.registry)}
+          setDraft={changeDraft} call={call} queue={queue} host={host.actions} saveSettings={saveSettings} onSubmit={submit} copy={copy}
+          probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
+          inventoryStale={snapshot.inventoryStale} backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap} />}
+        {data && tab === 'manage' && <ManageTab registry={data.registry} health={health} call={call} queue={queue}
+          persist={persist} saveSettings={saveSettings} styleSeed={styleSeed} notify={notify} openExternal={openLaunchPage} />}
+        {data && tab === 'gallery' && <GalleryTab registry={data.registry} call={call} queue={queue}
+          copy={copy} reuse={reuse} saveStyle={saveStyle} openOriginal={openOriginal} />}
+      </div>
+    </main>
+    {toast && <div className={`toast ${toast.error ? 'error' : ''}`}>
+      {toast.error && <CircleAlert size={17} aria-hidden="true" />}
+      <span role={toast.error ? 'alert' : 'status'}>{toast.text}</span>
+      <button className="button icon-button" aria-label="关闭通知" onClick={() => setToast(null)}><X size={16} /></button>
+    </div>}
+    {copyText !== null && <Dialog title="手动复制" onClose={() => setCopyText(null)}>
+      <Field label="宿主限制了剪贴板写入，请复制以下内容。">
+        <textarea className="code-input" readOnly rows={10} value={copyText} autoFocus onFocus={(event) => event.currentTarget.select()} />
+      </Field>
+    </Dialog>}
+  </div>;
+}

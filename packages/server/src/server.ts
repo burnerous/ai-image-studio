@@ -1,0 +1,412 @@
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/server';
+import type { CallToolResult, StandardSchemaWithJSON } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { inspectComfyApi, parseComfyApi } from './comfy.js';
+import { emptyBackendInventory } from './defaults.js';
+import { StudioError } from './errors.js';
+import { listPresetPacks, mergePresetPack } from './presets-pack.js';
+import { probeHttpBackend } from './probe.js';
+import { assertActiveBackend, hasFileError, resolveDataDir, sameBackendEndpoint, StudioStore } from './registry.js';
+import type { StudioDocuments } from './registry.js';
+import { directoryAvailable, forwardSlashes, galleryOptionsSchema, getGalleryMeta, scanCharacters, scanGallery } from './scanners.js';
+import { backendInventorySchema, backendSchema, backendStatusEntrySchema, comfyGraphSchema, engineSchema, idSchema, nameSchema, nodeMappingSchema, pathSchema, settingsPatchSchema, styleSchema, workflowSchema } from './schema.js';
+import type { BackendInventory, BackendStatusEntry, BackendStatuses, Registry, RemoteInventory, Workflow } from './schema.js';
+import { ThumbnailService } from './thumbnails.js';
+
+export const APP_RESOURCE_URI = 'ui://ai-image-studio/app.html';
+const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+const FALLBACK_HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>AI Image Studio</title></head><body><main><h1>AI Image Studio</h1><p>The Studio interface is awaiting its first build.</p></main></body></html>';
+const APP_ONLY = { ui: { visibility: ['app'] } };
+const RESULT_LIMIT = 1024 * 1024;
+const BOOTSTRAP_LIMIT = 100_000;
+const BOOTSTRAP_DESCRIPTION = 'Loaded the Studio registry.';
+const WORKFLOW_DESCRIPTION = 'Read the Studio workflow.';
+const CHARACTERS_DESCRIPTION = 'Listed local character LoRAs.';
+const INLINE_IMAGE = /data:image\/[^,\s"]*;base64,/i;
+
+export interface StudioServerOptions {
+  dataDir?: string;
+  serverDir?: string;
+  appHtmlPath?: string;
+  assetsDir?: string;
+  fetchImpl?: typeof fetch;
+}
+
+function boundedError(message: string): string {
+  const bytes = Buffer.alloc(2_048);
+  const { written } = new TextEncoder().encodeInto(message, bytes);
+  return bytes.toString('utf8', 0, written);
+}
+
+function errorResult(error: unknown): CallToolResult {
+  const message = boundedError(error instanceof z.ZodError
+    ? error.issues.slice(0, 12).map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('\n')
+    : error instanceof Error ? error.message : String(error));
+  const code = error instanceof StudioError ? error.code : error instanceof z.ZodError ? 'validation_failed' : 'studio_error';
+  return { isError: true, content: [{ type: 'text', text: message }], structuredContent: { error: { code, message } } };
+}
+
+function successResult(text: string, structuredContent: Record<string, unknown>): CallToolResult {
+  return { content: [{ type: 'text', text }], structuredContent };
+}
+
+function resultBytes(text: string, structuredContent: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify(successResult(text, structuredContent)), 'utf8');
+}
+
+function summary(registry: Registry) {
+  return { backends: registry.backends.length, engines: registry.engines.length, workflows: registry.workflows.length, styles: registry.styles.length };
+}
+
+function containsInlineImage(graph: Extract<Workflow, { mode: 'comfy_api' }>['raw_api_json']) {
+  return INLINE_IMAGE.test(JSON.stringify(graph))
+    || Object.values(graph).some(({ class_type }) => /image.*base64|base64.*image/i.test(class_type));
+}
+
+function bootstrapRegistry(registry: Registry, omitAllGraphs = false) {
+  const omitted_workflow_ids: string[] = [];
+  const workflows = registry.workflows.map((workflow) => {
+    if (workflow.mode !== 'comfy_api') return workflow;
+    const { raw_api_json, ...definition } = workflow;
+    if (!omitAllGraphs && !containsInlineImage(raw_api_json)) {
+      return workflow;
+    }
+    omitted_workflow_ids.push(workflow.id);
+    return definition;
+  });
+  return omitted_workflow_ids.length ? { registry: { ...registry, workflows }, omitted_workflow_ids } : { registry };
+}
+
+function getBackend(registry: Registry, backendId = registry.settings.active_backend_id) {
+  const backend = registry.backends.find(({ id }) => id === backendId);
+  if (!backend) throw new StudioError('unknown_backend', `Unknown backend ${backendId}`);
+  return backend;
+}
+
+function getInventory(inventory: RemoteInventory, backendId: string): BackendInventory {
+  return Object.hasOwn(inventory, backendId) ? inventory[backendId] : emptyBackendInventory();
+}
+
+function bootstrapContext(registry: Registry, inventory: RemoteInventory, statuses: BackendStatuses) {
+  const backend = getBackend(registry);
+  const backend_status = getBackendStatus(statuses, backend.id) ?? null;
+  return { active_backend: backend, backend_status, inventory: getInventory(inventory, backend.id), counts: summary(registry) };
+}
+
+function getBackendStatus(statuses: BackendStatuses, backendId: string) {
+  return Object.hasOwn(statuses, backendId) ? statuses[backendId] : undefined;
+}
+
+function projectBootstrapRegistry(registry: Registry, context: ReturnType<typeof bootstrapContext>) {
+  const full = bootstrapRegistry(registry);
+  return resultBytes(BOOTSTRAP_DESCRIPTION, { ...full, ...context }) < BOOTSTRAP_LIMIT ? full : bootstrapRegistry(registry, true);
+}
+
+function checkBootstrapBudget(projected: ReturnType<typeof bootstrapRegistry>, context: ReturnType<typeof bootstrapContext>) {
+  const wire = JSON.stringify(successResult(BOOTSTRAP_DESCRIPTION, { ...projected, ...context }));
+  if (INLINE_IMAGE.test(wire)) throw new StudioError('inline_image', 'Store Studio images as local file paths');
+  if (Buffer.byteLength(wire, 'utf8') >= BOOTSTRAP_LIMIT) {
+    throw new StudioError('bootstrap_too_large', 'Studio metadata and active inventory must fit in a bootstrap result smaller than 100 KB');
+  }
+}
+
+function checkRegistryBudget(registry: Registry, inventory: RemoteInventory, statuses: BackendStatuses) {
+  checkBootstrapBudget(bootstrapRegistry(registry, true), bootstrapContext(registry, inventory, statuses));
+}
+
+function prepareBackendStatus(
+  backendId: string,
+  fields: Omit<BackendStatusEntry, 'updated_at'>,
+  { registry, remoteInventory, backendStatuses }: StudioDocuments,
+): BackendStatusEntry {
+  const updated = { ...fields, updated_at: new Date().toISOString() };
+  checkRegistryBudget(registry, remoteInventory, { ...backendStatuses, [backendId]: updated });
+  return updated;
+}
+
+function checkWorkflowBudget(workflow: Workflow) {
+  if (resultBytes(WORKFLOW_DESCRIPTION, { workflow }) >= RESULT_LIMIT) {
+    throw new StudioError('workflow_too_large', 'This workflow is too large to retrieve in one tool response');
+  }
+}
+
+type SaveConflictCode = 'record_conflict' | 'workflow_conflict';
+
+function saveRecord<T extends { id: string }>(
+  records: T[], record: T, overwrite: boolean, conflictCode: SaveConflictCode,
+): void {
+  const index = records.findIndex(({ id }) => id === record.id);
+  if (index === -1) records.push(record);
+  else if (overwrite) records[index] = record;
+  else {
+    const kind = conflictCode === 'workflow_conflict' ? 'Workflow' : 'Record';
+    throw new StudioError(conflictCode, `${kind} ${record.id} already exists. Set overwrite to true to replace it.`);
+  }
+}
+
+function deleteRecord<T extends { id: string }>(records: T[], id: string): boolean {
+  const index = records.findIndex((record) => record.id === id);
+  if (index === -1) return false;
+  records.splice(index, 1);
+  return true;
+}
+
+async function getAppHtml(serverDir: string, appHtmlPath?: string): Promise<string> {
+  for (const path of [appHtmlPath, resolve(serverDir, '..', 'ui', 'app.html')]) {
+    if (!path) continue;
+    try {
+      return await readFile(path, 'utf8');
+    } catch (error) {
+      if (!hasFileError(error, 'ENOENT', 'ENOTDIR')) throw error;
+    }
+  }
+  return FALLBACK_HTML;
+}
+
+export async function createStudioServer(options: StudioServerOptions = {}): Promise<McpServer> {
+  const store = new StudioStore(options.dataDir ?? resolveDataDir());
+  await store.initialize();
+  const thumbnails = new ThumbnailService(store.dataDir);
+  const server = new McpServer({ name: 'ai-image-studio', version: '0.1.0' });
+  const serverDir = options.serverDir ?? dirname(fileURLToPath(import.meta.url));
+  const pluginRoot = resolve(serverDir, '..', '..');
+  const devBundleRoot = resolve(serverDir, '..', '..', '..', 'plugin-bundle');
+  const builtinCoverDirectories = options.assetsDir
+    ? [{ root: dirname(resolve(options.assetsDir)), directory: resolve(options.assetsDir, 'covers') }]
+    : [pluginRoot, devBundleRoot].map((root) => ({ root, directory: resolve(root, 'assets', 'covers') }));
+  const appHtmlPath = options.appHtmlPath ?? process.env.AI_STUDIO_APP_HTML;
+  const resourceMeta = { ui: { prefersBorder: false } };
+
+  server.registerResource('AI Image Studio', APP_RESOURCE_URI, { mimeType: APP_MIME_TYPE, _meta: resourceMeta }, async (uri) => ({
+    contents: [{ uri: uri.href, mimeType: APP_MIME_TYPE, _meta: resourceMeta, text: await getAppHtml(serverDir, appHtmlPath) }],
+  }));
+
+  function tool<Args>(
+    name: string,
+    description: string,
+    inputSchema: StandardSchemaWithJSON<unknown, Args>,
+    run: (args: Args) => Record<string, unknown> | Promise<Record<string, unknown>>,
+    metadata: Record<string, unknown> | null = APP_ONLY,
+    limit = RESULT_LIMIT,
+  ) {
+    // The SDK formats schema issues before invoking handlers. Bound those errors as well.
+    const standard = inputSchema['~standard'];
+    const boundedInput: typeof inputSchema = { '~standard': {
+      ...standard,
+      async validate(value) {
+        const result = await standard.validate(value);
+        if (!result.issues) return result;
+        const message = result.issues.slice(0, 12).map((issue) => {
+          const path = issue.path?.map((part) => String(typeof part === 'object' ? part.key : part)).join('.');
+          return path ? `${path}: ${issue.message}` : issue.message;
+        }).join('\n');
+        return { issues: [{ message: boundedError(message) }] };
+      },
+    } };
+    server.registerTool(name, { description, inputSchema: boundedInput, ...(metadata ? { _meta: metadata } : {}) }, async (args) => {
+      try {
+        const result = successResult(description, await run(args));
+        if (Buffer.byteLength(JSON.stringify(result), 'utf8') >= limit) {
+          throw new StudioError('result_too_large', `The ${name} result exceeds its ${limit}-byte budget`);
+        }
+        return result;
+      } catch (error) {
+        return errorResult(error);
+      }
+    });
+  }
+
+  tool('open_studio', 'Opened AI Image Studio.', z.object({ backendId: idSchema.optional() }), async ({ backendId }) => {
+    const { registry } = await store.initialize();
+    const { settings } = registry;
+    const [output_dir_available, local_loras_dir_available, k2_plugin_dir_available] = await Promise.all([
+      directoryAvailable(settings.output_dir), directoryAvailable(settings.local_loras_dir), directoryAvailable(settings.k2_plugin_dir),
+    ]);
+    return {
+      schema_version: registry.schema_version, active_backend: getBackend(registry, backendId), counts: summary(registry),
+      health: { output_dir_available, local_loras_dir_available, k2_plugin_dir_available },
+    };
+  }, {
+    ui: { resourceUri: APP_RESOURCE_URI },
+    'com.google.antigravity/ui': { entrypoints: [
+      { type: 'aux_pane', title: 'AI Image Studio' }, { type: 'global', title: 'AI Image Studio' },
+    ] },
+  });
+
+  tool('get_studio_config', 'Read the Studio configuration.', z.object({}), async () => {
+    const { registry, remoteInventory, backendStatuses } = await store.initialize();
+    const context = bootstrapContext(registry, remoteInventory, backendStatuses);
+    const projected = projectBootstrapRegistry(registry, context);
+    const metadata = { remote_inventory: remoteInventory, backend_statuses: backendStatuses };
+    const full = { ...projected, ...metadata };
+    if (resultBytes('Read the Studio configuration.', full) < RESULT_LIMIT) return full;
+    return { ...bootstrapRegistry(registry, true), ...metadata };
+  }, null);
+
+  tool('update_remote_inventory', 'Updated the backend inventory.', z.object({
+    backendId: idSchema,
+    inventory: backendInventorySchema.partial(),
+    mode: z.enum(['merge', 'replace']).default('merge'),
+  }), async ({ backendId, inventory, mode }) => {
+    const updated = await store.updateInventory((draft, registry, statuses) => {
+      getBackend(registry, backendId);
+      const previous = mode === 'merge' ? getInventory(draft, backendId) : emptyBackendInventory();
+      const merge = (key: keyof BackendInventory) => [...new Set([...previous[key], ...(inventory[key] ?? [])].map(forwardSlashes))];
+      draft[backendId] = { core_models: merge('core_models'), style_loras: merge('style_loras'), character_loras: merge('character_loras') };
+      if (backendId === registry.settings.active_backend_id) {
+        checkRegistryBudget(registry, draft, statuses);
+      }
+    });
+    const { core_models, style_loras, character_loras } = updated[backendId];
+    return {
+      backend_id: backendId, mode,
+      counts: { core_models: core_models.length, style_loras: style_loras.length, character_loras: character_loras.length },
+      updated_at: new Date().toISOString(),
+    };
+  }, null);
+
+  tool('update_backend_status', 'Updated the backend status snapshot.',
+    backendStatusEntrySchema.omit({ updated_at: true }).extend({ backendId: idSchema }), async ({ backendId, ...fields }) => {
+      const updated = await store.updateBackendStatus(backendId, (_previous, documents) => prepareBackendStatus(backendId, fields, documents));
+      return { backend_id: backendId, ...updated };
+    }, null);
+
+  tool('studio_probe_backend', 'Probed the HTTP backend.', z.object({ backendId: idSchema.optional() }), async ({ backendId }) => {
+    const { registry, backendStatuses } = await store.initialize();
+    if (backendId !== undefined) assertActiveBackend(registry, backendId);
+    const backend = getBackend(registry, backendId);
+    const before = getBackendStatus(backendStatuses, backend.id);
+    const probe = await probeHttpBackend(backend, options.fetchImpl);
+    const saved = await store.updateBackendStatus(backend.id, (previous, documents) => {
+      const current = getBackend(documents.registry, backend.id);
+      if (!sameBackendEndpoint(backend, current)) throw new StudioError('backend_changed', '后端配置已更改，请重新探测。');
+      // Compare the fields too in case two updates share the same millisecond timestamp.
+      if (previous?.updated_at !== before?.updated_at || JSON.stringify(previous) !== JSON.stringify(before)) return undefined;
+      return prepareBackendStatus(backend.id, { status: probe.status, summary: probe.summary, source: 'http_probe' }, documents);
+    }, { activeOnly: true });
+    if (!saved) return { backend_id: backend.id, stale: true, latency_ms: probe.latency_ms };
+    return { backend_id: backend.id, ...probe, updated_at: saved.updated_at };
+  });
+
+  tool('studio_bootstrap', BOOTSTRAP_DESCRIPTION, z.object({}), async () => {
+    const { registry, remoteInventory, backendStatuses } = await store.initialize();
+    const context = bootstrapContext(registry, remoteInventory, backendStatuses);
+    const projected = projectBootstrapRegistry(registry, context);
+    checkBootstrapBudget(projected, context);
+    return { ...projected, ...context };
+  }, APP_ONLY, BOOTSTRAP_LIMIT);
+
+  tool('studio_list_characters', CHARACTERS_DESCRIPTION, z.object({
+    backendId: idSchema.optional(), page: z.int().min(1).default(1), pageSize: z.int().min(1).max(200).default(60),
+  }), async ({ backendId, page, pageSize }) => {
+    const { registry, remoteInventory } = await store.initialize();
+    const backend = getBackend(registry, backendId);
+    const characters = await scanCharacters(registry.settings.local_loras_dir, remoteInventory, backend.id);
+    const total = characters.length;
+    const categories = [...new Set(characters.map(({ category }) => category))];
+    const metadata = { backendId: backend.id, total, categories };
+    // Pick a size that is safe for every page of this library so advancing by page never skips entries.
+    const emptyPage = { ...metadata, items: [], page: Number.MAX_SAFE_INTEGER, pageSize: 200, hasMore: false };
+    const available = RESULT_LIMIT - resultBytes(CHARACTERS_DESCRIPTION, emptyPage) - 1;
+    const largestItem = characters.reduce((largest, item) => Math.max(largest, Buffer.byteLength(JSON.stringify(item), 'utf8') + 1), 1);
+    const effectiveSize = Math.min(pageSize, Math.max(1, Math.floor(available / largestItem)));
+    const start = (page - 1) * effectiveSize;
+    const items = characters.slice(start, start + effectiveSize);
+    return { ...metadata, items, page, pageSize: effectiveSize, hasMore: start + items.length < total };
+  });
+
+  tool('studio_get_thumbnail', 'Requested image thumbnails.', z.object({
+    path: pathSchema.optional(), paths: z.array(pathSchema).min(1).max(256).optional(), maxWidth: z.number().optional(),
+  }).refine(({ path, paths }) => Boolean(path) !== Boolean(paths), 'Provide either path or paths'), async ({ path, paths, maxWidth }) => {
+    const { registry } = await store.initialize();
+    const sources = {
+      directories: [registry.settings.output_dir, registry.settings.local_loras_dir].filter(Boolean),
+      covers: registry.styles.flatMap(({ cover_image }) => cover_image ? [cover_image] : []),
+      builtinCoverDirectories,
+    };
+    if (paths) return { ...await thumbnails.getBatch({ paths, maxWidth }, sources) };
+    if (!path) throw new StudioError('missing_path', 'Provide an image path');
+    return thumbnails.get({ path, maxWidth }, sources);
+  });
+
+  tool('studio_list_preset_packs', 'Listed built-in Studio preset packs.', z.object({}), async () => {
+    const { registry } = await store.initialize();
+    return { packs: listPresetPacks(registry) };
+  });
+  tool('studio_install_preset_pack', 'Imported a built-in Studio preset pack.', z.object({
+    packId: idSchema, overwrite: z.boolean().default(false),
+  }), async ({ packId, overwrite }) => {
+    let result!: ReturnType<typeof mergePresetPack>;
+    await store.updateRegistry((registry) => { result = mergePresetPack(registry, packId, overwrite); }, checkRegistryBudget);
+    return result;
+  });
+
+  const byId = z.object({ id: idSchema });
+  const overwriteExisting = z.boolean().default(true);
+  const save = async <T extends { id: string }>(
+    records: (registry: Registry) => T[], record: T, overwrite: boolean, conflictCode: SaveConflictCode = 'record_conflict',
+  ) => {
+    await store.updateRegistry((registry) => saveRecord(records(registry), record, overwrite, conflictCode), checkRegistryBudget);
+    return { id: record.id, saved: true };
+  };
+  const remove = async <T extends { id: string }>(records: (registry: Registry) => T[], id: string) => {
+    let deleted = false;
+    await store.updateRegistry((registry) => { deleted = deleteRecord(records(registry), id); });
+    return { id, deleted };
+  };
+
+  tool('studio_save_style', 'Saved the Studio style.', z.object({ style: styleSchema, overwrite: overwriteExisting }),
+    ({ style, overwrite }) => save((registry) => registry.styles, style, overwrite));
+  tool('studio_delete_style', 'Processed the style deletion.', byId, ({ id }) => remove((registry) => registry.styles, id));
+  tool('studio_save_workflow', 'Saved the Studio workflow.', z.object({ workflow: workflowSchema, overwrite: overwriteExisting }), ({ workflow, overwrite }) => {
+    checkWorkflowBudget(workflow);
+    return save((registry) => registry.workflows, workflow, overwrite);
+  });
+  tool('studio_delete_workflow', 'Processed the workflow deletion.', byId, ({ id }) => remove((registry) => registry.workflows, id));
+  tool('studio_get_workflow', WORKFLOW_DESCRIPTION, byId, async ({ id }) => {
+    const { registry } = await store.initialize();
+    const workflow = registry.workflows.find((entry) => entry.id === id);
+    if (!workflow) throw new StudioError('unknown_workflow', `Unknown workflow ${id}`);
+    if (workflow.mode === 'comfy_api' && containsInlineImage(workflow.raw_api_json)) {
+      throw new StudioError('inline_image', 'Workflow contains inline images. Replace them with file references and re-import the workflow.');
+    }
+    checkWorkflowBudget(workflow);
+    return { workflow };
+  }, null);
+  tool('studio_save_engine', 'Saved the Studio engine.', z.object({ engine: engineSchema, overwrite: overwriteExisting }),
+    ({ engine, overwrite }) => save((registry) => registry.engines, engine, overwrite));
+  tool('studio_delete_engine', 'Processed the engine deletion.', byId, ({ id }) => remove((registry) => registry.engines, id));
+  tool('studio_save_backend', 'Saved the Studio backend.', z.object({ backend: backendSchema, overwrite: overwriteExisting }),
+    ({ backend, overwrite }) => save((registry) => registry.backends, backend, overwrite));
+  tool('studio_delete_backend', 'Processed the backend deletion.', byId, async ({ id }) => ({ id, deleted: await store.deleteBackend(id) }));
+
+  const rawApiJson = z.union([z.string().min(1), comfyGraphSchema]);
+  tool('studio_inspect_comfy_api', 'Inspected the ComfyUI API workflow.', z.object({ raw_api_json: rawApiJson }),
+    ({ raw_api_json }) => inspectComfyApi(raw_api_json));
+  tool('studio_import_comfy_api', 'Imported the ComfyUI API workflow.', z.object({
+    id: idSchema, name: nameSchema, engine_id: idSchema, node_mapping: nodeMappingSchema,
+    raw_api_json: rawApiJson, mode: z.literal('comfy_api').optional(), overwrite: z.boolean().default(false),
+  }), async ({ overwrite, ...workflow }) => {
+    const normalized = workflowSchema.parse({ ...workflow, mode: 'comfy_api', raw_api_json: parseComfyApi(workflow.raw_api_json) });
+    checkWorkflowBudget(normalized);
+    return save((registry) => registry.workflows, normalized, overwrite, 'workflow_conflict');
+  });
+
+  tool('studio_list_gallery', 'Listed the Studio gallery.', galleryOptionsSchema, async (options) => {
+    const { registry } = await store.initialize();
+    return scanGallery(registry.settings.output_dir, options);
+  });
+  tool('studio_get_gallery_meta', 'Read the gallery image metadata.', z.object({ path: pathSchema }), async ({ path }) => {
+    const { registry } = await store.initialize();
+    return getGalleryMeta(registry.settings.output_dir, path);
+  });
+  tool('studio_update_settings', 'Updated the Studio settings.', z.object({ settings: settingsPatchSchema }), async ({ settings }) => {
+    const updated = await store.updateRegistry((registry) => { Object.assign(registry.settings, settings); }, checkRegistryBudget);
+    return { settings: updated.settings };
+  });
+
+  return server;
+}

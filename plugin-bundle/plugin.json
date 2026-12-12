@@ -1,0 +1,12 @@
+{
+  "name": "ai-image-studio",
+  "displayName": "AI Image Studio",
+  "version": "0.1.0",
+  "description": "Antigravity 原生可视化 AI 出图工作台（MCP App）：浏览画风与角色缩略图、管理多底模与 ComfyUI 工作流、按多后端解耦下单并检索本地成品画廊。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 AI Image Studio 可视化出图工作台",
+    "用 35mm 霓虹胶片风格为我生成一张 16:9 电影感雨夜街景",
+    "帮我查看最近生成的成品画廊配方并复用同款风格"
+  ]
+}

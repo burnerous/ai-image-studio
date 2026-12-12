@@ -1,0 +1,337 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createDefaultRegistry } from '../../server/src/defaults.js';
+import { mergePresetPack } from '../../server/src/presets-pack.js';
+import { createStudioClient, installPresetPack, listPresetPacks, readToolResult } from '../src/lib/client';
+import type { CharacterEntry, GalleryDetail, ThumbnailResult } from '../src/lib/contracts';
+import { hostActions, openExternalLink, openOriginalInSidePane, sendBackendAction, sendOrder, toFileUri } from '../src/lib/host';
+import { buildBackendAction, buildOrder, initialOrder, selectStyle } from '../src/lib/order';
+import { galleryToOrder, galleryToStyle } from '../src/lib/recipes';
+import { fetchThumbnailBatches, ThumbnailQueue } from '../src/lib/thumbnails';
+import type { StudioClient } from '../src/lib/client';
+
+const mainCharacter: CharacterEntry = {
+  name: '星灯旅人', category: '原创故事', lora_rel: '角色lora/原创故事/星灯旅人.safetensors',
+  trigger_words: ['starlantern'], trigger_summary: 'starlantern', preview_path: null, synced: true,
+};
+
+function withKreaPack() {
+  const registry = createDefaultRegistry();
+  mergePresetPack(registry, 'krea2_advanced', false);
+  return registry;
+}
+
+describe('studio_order_v1', () => {
+  it('serializes the complete order and Chinese summary with current backend sync status', () => {
+    const registry = withKreaPack();
+    registry.settings.active_backend_id = 'http_comfy_local';
+    registry.backends.find(({ id }) => id === 'http_comfy_local')!.enabled = true;
+    const order = buildOrder({
+      ...initialOrder(registry), engineId: 'krea2_turbo', workflowId: 'krea2_graphic', styleId: 'style_pioneer_poster',
+      characters: [{ name: mainCharacter.name, lora_rel: mainCharacter.lora_rel, strength: 0.8 }],
+      aspect: '4:5', count: 2, preGenAsk: true, idea: '  标题写 STARLANTERN  ',
+    }, registry, ['角色lora\\原创故事\\星灯旅人.safetensors']);
+    const expected = {
+      studio_order_v1: {
+        backend_id: 'http_comfy_local', engine_id: 'krea2_turbo', workflow_id: 'krea2_graphic',
+        style_id: 'style_pioneer_poster',
+        characters: [{ name: '星灯旅人', lora_rel: '角色lora/原创故事/星灯旅人.safetensors', strength: 0.8, synced_on_backend: true }],
+        aspect: '4:5', count: 2, pre_gen_ask: true, user_idea: '标题写 STARLANTERN',
+      },
+    };
+    expect(order?.payload).toEqual(expected);
+    expect(order?.json).toBe(JSON.stringify(expected));
+    expect(order?.summary).toBe('日系先锋平面海报 · 星灯旅人 · 4:5 · 2 张');
+    expect(order?.message).toContain('生成前先追问 2–3 个细节');
+    expect(order?.message?.split('\n').at(-2)).toBe(order?.json);
+  });
+
+  it('supports a character-free order, clears an incompatible style, and rejects a missing workflow', () => {
+    const registry = withKreaPack();
+    const draft = initialOrder(registry);
+    const order = buildOrder({ ...draft, styleId: 'style_pioneer_poster' }, registry, []);
+    expect(order?.payload.studio_order_v1).toMatchObject({ style_id: null, characters: [] });
+    expect(order?.summary).toContain('无角色');
+    expect(buildOrder({ ...draft, workflowId: 'missing' }, registry, [])).toBeNull();
+  });
+
+  it('uses all six starters with manual recipes and a configured generic HTTP backend', () => {
+    const registry = createDefaultRegistry();
+    for (const backendId of ['manual', 'http_comfy_local']) {
+      registry.settings.active_backend_id = backendId;
+      registry.backends.find(({ id }) => id === backendId)!.enabled = true;
+      for (const style of registry.styles) {
+        const order = buildOrder({ ...initialOrder(registry), styleId: style.id, aspect: style.default_aspect }, registry, []);
+        expect(order?.payload.studio_order_v1).toMatchObject({
+          backend_id: backendId, style_id: style.id, engine_id: 'universal_comfy', workflow_id: 'starter_t2i', characters: [],
+        });
+        expect(order?.message).toContain(backendId === 'manual' ? '不提交生图任务' : '润色英文提示词并生图');
+      }
+    }
+  });
+
+  it('applies a starter style without switching away from a user-selected workflow or dropping it from the order', () => {
+    const registry = withKreaPack();
+    const engine = registry.engines.find(({ id }) => id === 'krea2_turbo')!;
+    engine.aspect_resolutions = { '4:5': [800, 1000] };
+    const current = { ...initialOrder(registry), engineId: engine.id, workflowId: 'krea2_standard_api', aspect: '4:5' };
+    const starter = registry.styles.find(({ id }) => id === 'style_french_watercolor')!;
+    const draft = selectStyle(current, starter, registry);
+    expect(draft).toMatchObject({ engineId: engine.id, workflowId: current.workflowId, styleId: starter.id, aspect: '4:5' });
+    expect(buildOrder(draft, registry, [])?.payload.studio_order_v1).toMatchObject({
+      engine_id: engine.id, workflow_id: current.workflowId, style_id: starter.id, aspect: '4:5',
+    });
+    const advanced = registry.styles.find(({ id }) => id === 'style_auroral')!;
+    expect(selectStyle(draft, advanced, registry)).toMatchObject({ engineId: engine.id, workflowId: advanced.workflow_id, styleId: advanced.id });
+    expect(selectStyle({ ...current, workflowId: 'removed' }, starter, registry)).toMatchObject({
+      engineId: starter.engine_id, workflowId: starter.workflow_id, styleId: starter.id, aspect: '3:2',
+    });
+  });
+});
+
+describe('MCP bridge', () => {
+  it('opens only HTTP(S) links advertised by the host and reports copy fallback reasons', async () => {
+    expect(hostActions({ openLinks: {} }).canOpenLinks).toBe(true);
+    expect(hostActions({ openLinks: {} }, { capabilities: { openLinks: false } }).canOpenLinks).toBe(false);
+    expect(hostActions({}).canOpenLinks).toBe(false);
+    const url = 'https://example.test/launch';
+    const openLink = vi.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({ isError: true }).mockRejectedValueOnce({ code: -32601 });
+    const app = { openLink };
+    for (const invalid of ['javascript:alert(1)', 'file:///tmp/a', 'data:text/plain,test', 'http:example.test', '//example.test',
+      'https://user:pass@example.test', 'http://user@example.test', 'https://:pass@example.test', 'builtin://covers/slide.webp']) {
+      await expect(openExternalLink(invalid, app, true)).resolves.toEqual({ ok: false, reason: 'invalid_url' });
+    }
+    await expect(openExternalLink(url, app, false)).resolves.toEqual({ ok: false, reason: 'unsupported' });
+    expect(openLink).not.toHaveBeenCalled();
+    await expect(openExternalLink(url, app, true)).resolves.toEqual({ ok: true });
+    expect(openLink).toHaveBeenCalledExactlyOnceWith({ url });
+    await expect(openExternalLink(url, app, true)).resolves.toEqual({ ok: false, reason: 'failed' });
+    await expect(openExternalLink(url, app, true)).resolves.toEqual({ ok: false, reason: 'unsupported' });
+  });
+
+  it('builds a read-only backend status action', () => {
+    const command = buildBackendAction({ id: 'compute', type: 'colab_drive', name: '测试后端' }, 'status');
+    expect(command.summary).toBe('请只读检查「测试后端」的当前状态。');
+    expect(command.json).toBe('{"studio_backend_action_v1":{"action":"status","backend_id":"compute","backend_type":"colab_drive","backend_name":"测试后端"}}');
+    expect(command.message.split('\n').at(-2)).toBe(command.json);
+  });
+
+  it.each(['warmup', 'stop'] as const)('builds a compact %s action and routes it to a new conversation in global view', async (action) => {
+    const command = buildBackendAction({ id: 'compute', type: 'colab_drive', name: '测试后端' }, action);
+    const expected = { studio_backend_action_v1: { action, backend_id: 'compute', backend_type: 'colab_drive', backend_name: '测试后端' } };
+    expect(command.json).toBe(JSON.stringify(expected));
+    expect(command.message).toContain(action === 'warmup' ? '检查并预热' : '停止');
+    expect(command.message.split('\n').at(-2)).toBe(command.json);
+    const sendMessage = vi.fn().mockResolvedValue({});
+    await expect(sendBackendAction({ sendMessage }, command.message, hostActions({ message: {} }, { surface: 'global' }))).resolves.toBe('sent');
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith({ role: 'user', content: [{ type: 'text', text: command.message }],
+      _meta: { 'com.google.antigravity/message': { target: 'new' } } });
+    await expect(sendBackendAction({ sendMessage }, command.message, hostActions({}, { surface: 'global' }))).resolves.toBe('unsupported');
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('converts Windows drive paths and escapes each segment', () => {
+    expect(toFileUri('D:\\样例\\输出\\a #5%?.png')).toBe(
+      'file:///d:/%E6%A0%B7%E4%BE%8B/%E8%BE%93%E5%87%BA/a%20%235%25%3F.png',
+    );
+    expect(toFileUri('E:/作品/a.png')).toBe('file:///e:/%E4%BD%9C%E5%93%81/a.png');
+    expect(toFileUri('\\\\nas\\share\\画稿.png')).toBe('file://nas/share/%E7%94%BB%E7%A8%BF.png');
+    expect(() => toFileUri('D:relative.png')).toThrow('绝对路径');
+    expect(() => toFileUri('builtin://covers/slide.webp')).toThrow('内置封面只能在工作台中预览');
+  });
+
+  it('lists and imports packs via MCP without sending an overwrite request', async () => {
+    const callServerTool = vi.fn().mockResolvedValue({ content: [], structuredContent: { packs: [] } });
+    const call = createStudioClient({ callServerTool });
+    const { signal } = new AbortController();
+    expect(await listPresetPacks(call, signal)).toEqual({ packs: [] });
+    await installPresetPack(call, 'krea2_advanced');
+    expect(callServerTool.mock.calls).toEqual([
+      [{ name: 'studio_list_preset_packs', arguments: {} }, { signal }],
+      [{ name: 'studio_install_preset_pack', arguments: { packId: 'krea2_advanced' } }, undefined],
+    ]);
+  });
+
+  it('adapts advertised capabilities and puts the new-conversation extension in message metadata', async () => {
+    expect(hostActions({ message: {}, updateModelContext: {} }, { surface: 'global', capabilities: { updateModelContext: false } }))
+      .toMatchObject({ surface: 'global', canMessage: true, canAttach: false });
+    expect(hostActions({}, { surface: 'aux_pane' })).toMatchObject({ surface: 'aux_pane', canMessage: false, canAttach: false });
+    const sendMessage = vi.fn().mockResolvedValue({});
+    await sendOrder({ sendMessage }, 'studio order', 'global');
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith({
+      role: 'user', content: [{ type: 'text', text: 'studio order' }], _meta: { 'com.google.antigravity/message': { target: 'new' } },
+    });
+  });
+
+  it('preserves server errors, SDK validation text and structured item failures', () => {
+    expect(() => readToolResult({ isError: true, content: [{ type: 'text', text: 'Invalid input: path' }] }))
+      .toThrow('Invalid input: path');
+    expect(() => readToolResult({ isError: true, content: [], structuredContent: { error: { code: 'unknown', message: 'Missing' } } }))
+      .toThrow('Missing');
+    expect(() => readToolResult({ content: [], structuredContent: { ok: false, error: 'path_not_allowed' } }))
+      .toThrow('path_not_allowed');
+    expect(readToolResult({ content: [], structuredContent: { items: [{ ok: false }] } })).toEqual({ items: [{ ok: false }] });
+  });
+
+  it('sends the encoded file URI and translates both forms of host RPC failure', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce({ code: -32601, message: 'Method not found' })
+      .mockResolvedValueOnce({ isError: true, error: { message: 'File unavailable' } });
+    const file = 'D:\\图片\\a.png';
+    await openOriginalInSidePane({ request }, file);
+    expect(request.mock.calls[0][0]).toEqual({
+      method: 'com.google.antigravity/toggle-aux-pane',
+      params: { tabType: 'fileView', uri: 'file:///d:/%E5%9B%BE%E7%89%87/a.png' },
+    });
+    await expect(openOriginalInSidePane({ request }, file)).rejects.toMatchObject({
+      code: -32601, message: '当前宿主不支持在侧边栏打开原图。',
+    });
+    await expect(openOriginalInSidePane({ request }, file)).rejects.toThrow('File unavailable');
+  });
+});
+
+const gallery: GalleryDetail = {
+  path: 'd:\\样例\\输出\\海报.png', filename: '海报.png', mtimeMs: 100, size: 1000,
+  meta: {
+    preset: 'graphic', preset_title: '日系海报', aspect: '4:5', intent_zh: '雨夜海报',
+    full_prompt: 'Editorial poster, dark blue palette.', trigger_prefix: 'poster',
+    char: 'starlantern', char_zh: '星灯旅人',
+    loras: [
+      { name: 'Krea\\poster.safetensors', strength_model: 0.55, strength_clip: 0.42 },
+      { name: 'loras/角色lora/原创故事/星灯旅人.safetensors', strength_model: 0.93, strength_clip: 0.72 },
+    ],
+  },
+};
+
+describe('gallery recipes', () => {
+  it('maps a legacy preset and Windows LoRA paths to a draft bound to the local library', () => {
+    const result = galleryToOrder(gallery, withKreaPack(), [mainCharacter]);
+    expect(result).toEqual({
+      workflowMissing: false, charactersPartial: false,
+      draft: {
+        engineId: 'krea2_turbo', workflowId: 'krea2_graphic', styleId: null,
+        aspect: '4:5', idea: '雨夜海报', count: 1, preGenAsk: false,
+        characters: [{ name: '星灯旅人', lora_rel: mainCharacter.lora_rel, strength: 0.93 }],
+      },
+    });
+  });
+
+  it('opens a style draft with a distinct ID, original cover, workflow, weights and prompt', () => {
+    const registry = withKreaPack();
+    registry.styles[0].id = 'style_1';
+    expect(galleryToStyle(gallery, registry)).toEqual({
+      id: 'style_2', name: '日系海报', engine_id: 'krea2_turbo', workflow_id: 'krea2_graphic', default_aspect: '4:5',
+      enable_trigger: true, tags: [], cover_image: gallery.path, override_loras: gallery.meta?.loras, prompt_guide: gallery.meta?.full_prompt,
+    });
+  });
+
+  it('keeps a removed workflow unbound and treats absent metadata as a usable cover', () => {
+    const registry = withKreaPack();
+    const removed = galleryToOrder({ ...gallery, meta: { preset: 'gone', char: 'Unknown' } }, registry, []);
+    expect(removed).toMatchObject({ workflowMissing: true, charactersPartial: true, draft: { workflowId: '', characters: [] } });
+    expect(galleryToStyle({ ...gallery, meta: null }, registry)).toMatchObject({
+      name: '海报', cover_image: gallery.path, override_loras: null, prompt_guide: '',
+    });
+  });
+
+  it('restores a compatible style ID and flags an individually unresolved second character', () => {
+    const registry = withKreaPack();
+    const result = galleryToOrder({ ...gallery, meta: {
+      ...gallery.meta,
+      style_id: 'style_pioneer_poster',
+      characters: [
+        { name: '星灯旅人', lora_rel: mainCharacter.lora_rel, strength: 0.79 },
+        { name: '田园旅人', lora_rel: '角色lora/原创故事/田园旅人.safetensors', strength: 0.97 },
+      ],
+    } }, registry, [mainCharacter]);
+    expect(result.draft.styleId).toBe('style_pioneer_poster');
+    expect(result.draft.characters).toEqual([{ name: '星灯旅人', lora_rel: mainCharacter.lora_rel, strength: 0.79 }]);
+    expect(result.charactersPartial).toBe(true);
+    const incompatible = galleryToOrder({ ...gallery, meta: { ...gallery.meta, style_id: 'style_art_nouveau' } }, registry, [mainCharacter]);
+    expect(incompatible.draft.styleId).toBeNull();
+  });
+
+  it('flags a missing character in legacy LoRA stacks without flagging style LoRAs or name aliases', () => {
+    const registry = withKreaPack();
+    const missing = { name: 'loras\\角色lora\\原创故事\\田园旅人.safetensors', strength_model: 0.9 };
+    const result = galleryToOrder({ ...gallery, meta: { ...gallery.meta, loras: [...gallery.meta!.loras as unknown[], missing] } },
+      registry, [mainCharacter]);
+    expect(result.draft.characters).toHaveLength(1);
+    expect(result.charactersPartial).toBe(true);
+    const withNames = galleryToOrder({ ...gallery, meta: { ...gallery.meta, char: 'starlantern, lily', char_zh: '星灯旅人、田园旅人' } },
+      registry, [mainCharacter]);
+    expect(withNames.charactersPartial).toBe(true);
+  });
+
+  it('honors an explicitly empty trigger prefix when saving a style', () => {
+    const registry = withKreaPack();
+    const workflow = registry.workflows.find(({ id }) => id === 'krea2_graphic')!;
+    if (workflow.mode !== 'template') throw new Error('Expected the graphic template');
+    workflow.enable_trigger = true;
+    expect(galleryToStyle({ ...gallery, meta: { ...gallery.meta, trigger_prefix: '' } }, registry).enable_trigger).toBe(false);
+    expect(galleryToStyle({ ...gallery, meta: { preset: 'graphic' } }, registry).enable_trigger).toBe(true);
+  });
+});
+
+function thumbnail(path: string): Extract<ThumbnailResult, { ok: true }> {
+  return { path, ok: true, dataUrl: 'data:image/webp;base64,AAAA', bytes: 3, maxWidth: 320, cached: false };
+}
+
+describe('thumbnail batching', () => {
+  it.each(['png', 'jpeg', 'webp'])('accepts %s from the sharp-free server fallback', async (format) => {
+    const path = 'fixture.png';
+    const dataUrl = 'data:image/' + format + ';base64,AAAA';
+    const call = vi.fn<StudioClient>().mockResolvedValue({
+      items: [{ ...thumbnail(path), dataUrl }], truncated: false, remainingPaths: [],
+    });
+    const queue = new ThumbnailQueue(call);
+    queue.request(path, 320);
+    await vi.waitFor(() => expect(queue.read(path, 320)).toMatchObject({ state: 'ready', url: dataUrl }));
+  });
+  it('fetches a replaced gallery image again when its modification time changes', async () => {
+    const path = 'D:\\画廊\\作品.png';
+    const first = { ...thumbnail(path), dataUrl: 'data:image/webp;base64,AAAA' };
+    const second = { ...thumbnail(path), dataUrl: 'data:image/webp;base64,BBBB' };
+    const call = vi.fn<StudioClient>()
+      .mockResolvedValueOnce({ items: [first], truncated: false, remainingPaths: [] })
+      .mockResolvedValueOnce({ items: [second], truncated: false, remainingPaths: [] });
+    const queue = new ThumbnailQueue(call);
+    queue.request(path, 320, 100);
+    await vi.waitFor(() => expect(queue.read(path, 320, 100)).toMatchObject({ state: 'ready', url: first.dataUrl }));
+    queue.request(path, 320, 100);
+    expect(call).toHaveBeenCalledTimes(1);
+    queue.request(path, 320, 101);
+    await vi.waitFor(() => expect(queue.read(path, 320, 101)).toMatchObject({ state: 'ready', url: second.dataUrl }));
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it('deduplicates paths and drains 10-path chunks sequentially, resuming truncated work', async () => {
+    const paths = Array.from({ length: 23 }, (_, i) => i + '.png');
+    const fetch = vi.fn(async (batch: string[]) => {
+      const truncated = batch[0] === paths[0];
+      const completed = truncated ? batch.slice(0, 4) : batch;
+      return { truncated, items: completed.map(thumbnail), remainingPaths: truncated ? batch.slice(4) : [] };
+    });
+    const emit = vi.fn();
+    await fetchThumbnailBatches([...paths, paths[0], paths[4]], 320, fetch, emit);
+    expect(fetch.mock.calls.map(([batch]) => batch)).toEqual([
+      paths.slice(0, 10), paths.slice(4, 10), paths.slice(10, 20), paths.slice(20),
+    ]);
+    expect(emit.mock.calls.map(([path]) => path)).toEqual(paths);
+  });
+
+  it('reports failed and missing items and stops a truncation response without progress', async () => {
+    const denied: ThumbnailResult = { path: 'denied.png', ok: false, error: 'path_not_allowed' };
+    const fetch = vi.fn()
+      .mockResolvedValueOnce({ truncated: true, items: [denied], remainingPaths: ['retry.png'] })
+      .mockResolvedValueOnce({ truncated: true, items: [], remainingPaths: ['retry.png'] });
+    const emit = vi.fn();
+    await fetchThumbnailBatches(['denied.png', 'retry.png', 'missing.png'], 640, fetch, emit);
+    expect(fetch.mock.calls).toEqual([
+      [['denied.png', 'retry.png', 'missing.png'], 640], [['retry.png'], 640],
+    ]);
+    expect(emit.mock.calls).toEqual([
+      ['denied.png', denied], ['missing.png', undefined], ['retry.png'],
+    ]);
+  });
+});

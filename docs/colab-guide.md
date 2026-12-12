@@ -1,0 +1,50 @@
+# Google Colab 远程 GPU 接入指南（无需 `colab-monitor`）
+
+AI Image Studio 的远程 Colab 方案**不依赖任何第三方 Colab 自动化插件**。你只需在 Google Colab 中运行仓库内置的脱敏启动笔记本 `plugin-bundle/notebooks/Krea2-Boot.ipynb`，通过临时 HTTPS 隧道将 ComfyUI 暴露给本地的 `http_comfy` 后端即可直连出图。
+
+---
+
+## 1. 准备工作
+
+1. **Google Colab 账号**：推荐使用 **L4（24 GB 显存）** 或 **A100（40/80 GB 显存）** 运行 Krea-2 推理；T4 仅适合轻量底模或较低分辨率测试。
+2. **Google Drive 存储空间**：存放 Krea-2 官方核心权重约需 **20 GB** 空间，另预留空间给可选风格/角色 LoRA。
+3. **导入笔记本**：将仓库内的 `plugin-bundle/notebooks/Krea2-Boot.ipynb` 上传到你的 Google Drive（例如 `MyDrive/Krea2-Studio/Krea2-Boot.ipynb`），并在 Google Colab 中打开。
+
+---
+
+## 2. 在 Colab 中启动 ComfyUI 与临时隧道
+
+在 Colab 菜单选择 `代码执行程序 -> 更改运行时类型 -> L4 GPU / A100 GPU`，然后依次运行 Notebook 单元格：
+
+1. **单元格 1 · 挂载 Google Drive**：将模型目录持久挂载至 `/content/drive/MyDrive/Krea2-Studio/models`（下次开机无需重复下载 19 GB 模型）。
+2. **单元格 2 · 安装无头 ComfyUI 与算子依赖**：克隆 ComfyUI 并安装 `requirements.txt` 与 `comfy-kitchen`。
+3. **单元格 3 · 下载官方核心模型**：从 HuggingFace `Comfy-Org/Krea-2` 断点续传拉取核心权重（已存在会自动跳过），并打印可选 LoRA 目录清单。
+4. **单元格 4 · 启动 ComfyUI 与 `cloudflared` 临时隧道**：
+   - 使用 `--fast fp8_matrix_mult cublas_ops` 启动 ComfyUI（避免在 L4 24 GB 上因裸 `--fast` 开启 CUDA Graphs 导致 4K 超分阶段显存溢出）。
+   - 启动免注册的 `cloudflared tunnel --url http://127.0.0.1:8188`，控制台会打印类似如下的临时地址：
+     ```text
+     https://random-words-example.trycloudflare.com
+     ```
+
+---
+
+## 3. 填入 AI Image Studio 面板
+
+1. 在 Antigravity 中打开 **AI Image Studio** 面板，切换到 **管理（Manage） -> 后端（Backends）**。
+2. 编辑预置的 **Google Colab GPU（隧道直连 HTTP）** 后端（类型为 `http_comfy`）：
+   - 将 **服务地址（`base_url`）** 更新为 Colab 控制台打印的 `https://*.trycloudflare.com` 地址。
+   - 可选：将你 Google Drive 中 `Krea2-Boot.ipynb` 的浏览器地址填入 **启动页链接（`launch_url`）**，以后可直接点面板顶部「打开启动页」一键跳回 Colab。
+   - 勾选 **启用（Enabled）** 并保存，然后在面板顶部切换当前活动后端为该后端。
+3. 点击面板顶部的 **检查 / 预热**：本机 MCP Server 会发起一次 5 秒只读健康探测（`GET /system_stats`），确认 ComfyUI 已在线就绪。
+4. 在 **管理（Manage） -> 内置预设包** 中点击 **导入预设包** 加载 **Krea-2 进阶预设包**（不会自动下载模型，仅写入 Krea-2 引擎、工作流与画风定义）。
+5. 回到 **创作下单台（Create）**：
+   - 将 **工作流** 切换为 **`Krea 2 Turbo 标准 API（无 LoRA）`**（或 `krea2_raw` 零 LoRA 模板）；注意不要停留在默认的通用示例工作流 `starter_t2i`（该示例引用了 SD 1.5 checkpoint，Colab 笔记本只拉取 Krea-2 权重）。
+   - 任选一个零 LoRA 画风（提供 `prompt_guide` 润色指导），输入构想并下单，即可直连 Colab ComfyUI 出图、自动下载成品 PNG 与 `_meta.json` 到你的本地输出目录。
+
+---
+
+## 4. 安全提醒与费用控制
+
+- **请勿公开分享临时隧道 URL**：`trycloudflare.com` 临时链接默认无额外登录密码，谁拿到链接谁就能向你的 ComfyUI 提交任务。该链接仅在当前 Colab 会话期间有效，停止运行时即失效。
+- **出图结束记得关机**：在 Colab 页面点击「代码执行程序 -> 断开连接并删除运行时」，避免 L4/A100 持续消耗计算单元（CU）。
+- **上传自定义 LoRA**：直接把 `.safetensors` 放进 Google Drive 的 `Krea2-Studio/models/loras/` 对应子目录，ComfyUI 会热识别新 LoRA，无需重启服务。

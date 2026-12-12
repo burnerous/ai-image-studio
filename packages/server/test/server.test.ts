@@ -1,0 +1,678 @@
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
+import sharp from 'sharp';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createStudioServer } from '../src/server.js';
+import { probeHttpBackend } from '../src/probe.js';
+import { StudioStore } from '../src/registry.js';
+import { backendSchema } from '../src/schema.js';
+import { comfyGraph, temporaryDirectory } from './fixtures.js';
+
+const uri = 'ui://ai-image-studio/app.html';
+const appOnly = [
+  'studio_bootstrap', 'studio_list_characters', 'studio_get_thumbnail', 'studio_save_style', 'studio_delete_style',
+  'studio_save_workflow', 'studio_delete_workflow', 'studio_inspect_comfy_api', 'studio_import_comfy_api',
+  'studio_save_engine', 'studio_delete_engine', 'studio_save_backend', 'studio_delete_backend',
+  'studio_list_gallery', 'studio_get_gallery_meta', 'studio_update_settings', 'studio_probe_backend',
+  'studio_list_preset_packs', 'studio_install_preset_pack',
+];
+
+describe('backend launch URL', () => {
+  it('preserves optional HTTP(S) launch URLs and accepts a cleared field', () => {
+    const manual = { id: 'manual', name: 'Manual', type: 'manual' };
+    expect(backendSchema.parse(manual)).not.toHaveProperty('launch_url');
+    for (const launch_url of ['', 'https://example.test/launch', 'http://localhost:8188']) {
+      expect(backendSchema.parse({ ...manual, launch_url })).toHaveProperty('launch_url', launch_url);
+    }
+  });
+
+  it('rejects malformed, oversized and non-HTTP launch URLs', () => {
+    for (const launch_url of ['javascript:alert(1)', 'file:///test', 'data:text/plain,test',
+      'ftp://example.test', 'https:example.test', 'https://', `https://example.test/${'a'.repeat(1024)}`]) {
+      expect(backendSchema.safeParse({ id: 'manual', name: 'Manual', type: 'manual', launch_url }).success, launch_url).toBe(false);
+    }
+  });
+
+  it.each(['http://user:pass@example.test', 'https://user@example.test', 'https://:pass@example.test', 'http:example.test'])
+    ('rejects unsafe launch and base URLs (%s)', (url) => {
+      for (const type of ['http_comfy', 'cloud_api']) {
+        const backend = { id: 'test', name: 'Test', type, base_url: 'https://example.test' };
+        expect(backendSchema.safeParse({ ...backend, launch_url: url }).success).toBe(false);
+        expect(backendSchema.safeParse({ ...backend, base_url: url }).success).toBe(false);
+      }
+    });
+});
+
+describe('AI Image Studio over MCP', () => {
+  const temp = temporaryDirectory();
+  let server: Awaited<ReturnType<typeof createStudioServer>>;
+  let client: Client;
+  const fetchImpl = vi.fn<typeof fetch>();
+
+  beforeEach(async () => {
+    const store = new StudioStore(temp());
+    await store.initialize();
+    await store.updateRegistry(({ settings }) => {
+      settings.output_dir = temp();
+      settings.local_loras_dir = temp();
+      settings.k2_plugin_dir = temp();
+    });
+    fetchImpl.mockReset().mockRejectedValue(new Error('Unexpected test request'));
+    server = await createStudioServer({
+      dataDir: temp(), serverDir: join(temp(), 'dist'), assetsDir: join(temp(), 'assets'),
+      appHtmlPath: join(temp(), 'dev.html'), fetchImpl,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: 'studio-test', version: '1.0.0' });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+  });
+
+  afterEach(async () => {
+    await client?.close();
+    await server?.close();
+  });
+
+  async function call(name: string, args: Record<string, unknown> = {}) {
+    const result = await client.callTool({ name, arguments: args });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(result.content).toMatchObject([{ type: 'text' }]);
+    expect(result.structuredContent).toBeDefined();
+    return { ...result, structuredContent: result.structuredContent as Record<string, unknown> };
+  }
+
+  it.each([
+    ['style', 'styles', {
+      id: 'parallel-style', name: 'first', engine_id: 'universal_comfy', workflow_id: 'starter_t2i',
+      default_aspect: '4:5', enable_trigger: false, tags: [], prompt_guide: '',
+    }],
+    ['workflow', 'workflows', {
+      id: 'parallel-workflow', name: 'first', engine_id: 'universal_comfy', mode: 'template', preset_key: 'raw',
+    }],
+    ['engine', 'engines', {
+      id: 'parallel-engine', name: 'first', family: 'test', core_models: {}, aspect_resolutions: {},
+    }],
+    ['backend', 'backends', {
+      id: 'parallel-backend', name: 'first', type: 'manual', enabled: true,
+    }],
+  ] as const)('rejects concurrent create-only saves for %s and keeps default updates compatible', async (kind, group, record) => {
+    const name = 'studio_save_' + kind;
+    const attempts = [record, { ...record, name: 'second' }];
+    const results = await Promise.all(attempts.map((entry) =>
+      client.callTool({ name, arguments: { [kind]: entry, overwrite: false } })));
+    const winner = results.findIndex((result) => !result.isError);
+    expect(winner).toBeGreaterThanOrEqual(0);
+    expect(results[1 - winner]).toMatchObject({
+      isError: true, structuredContent: { error: { code: 'record_conflict', message: expect.stringContaining(record.id) } },
+    });
+    expect((await call('studio_bootstrap')).structuredContent).toMatchObject({
+      registry: { [group]: expect.arrayContaining([expect.objectContaining({ id: record.id, name: attempts[winner].name })]) },
+    });
+    await call(name, { [kind]: { ...record, name: 'updated' } });
+    expect((await call('studio_bootstrap')).structuredContent).toMatchObject({
+      registry: { [group]: expect.arrayContaining([expect.objectContaining({ id: record.id, name: 'updated' })]) },
+    });
+  });
+
+  it('exposes the exact tools and entrypoint visibility and serves the UI resource', async () => {
+    const { tools } = await client.listTools();
+    expect(tools.map(({ name }) => name).sort()).toEqual([
+      ...appOnly, 'open_studio', 'get_studio_config', 'studio_get_workflow', 'update_remote_inventory', 'update_backend_status',
+    ].sort());
+    expect(tools.find(({ name }) => name === 'open_studio')).toMatchObject({
+      _meta: { ui: { resourceUri: uri }, 'com.google.antigravity/ui': { entrypoints: [
+        { type: 'aux_pane', title: 'AI Image Studio' }, { type: 'global', title: 'AI Image Studio' },
+      ] } },
+    });
+    for (const name of appOnly) {
+      expect(tools.find((tool) => tool.name === name)?._meta).toEqual({ ui: { visibility: ['app'] } });
+    }
+    for (const name of ['get_studio_config', 'studio_get_workflow', 'update_remote_inventory', 'update_backend_status']) {
+      expect(tools.find((tool) => tool.name === name)?._meta?.ui).toBeUndefined();
+    }
+    expect((await client.listResources()).resources).toMatchObject([{ uri, mimeType: 'text/html;profile=mcp-app', _meta: { ui: { prefersBorder: false } } }]);
+    expect((await client.readResource({ uri })).contents).toMatchObject([{
+      uri, mimeType: 'text/html;profile=mcp-app', text: expect.stringContaining('<!doctype html>'), _meta: { ui: { prefersBorder: false } },
+    }]);
+    await mkdir(join(temp(), 'ui'));
+    await writeFile(join(temp(), 'ui', 'app.html'), '<!doctype html><title>Bundled UI</title>', 'utf8');
+    expect((await client.readResource({ uri }, { cacheMode: 'bypass' })).contents[0]).toMatchObject({ text: '<!doctype html><title>Bundled UI</title>' });
+    await writeFile(join(temp(), 'dev.html'), '<!doctype html><title>开发</title>', 'utf8');
+    expect((await client.readResource({ uri }, { cacheMode: 'bypass' })).contents[0]).toMatchObject({ text: '<!doctype html><title>开发</title>' });
+  });
+
+  async function readStatuses() {
+    return JSON.parse(await readFile(join(temp(), 'backend_status.json'), 'utf8'));
+  }
+
+  async function activateBackend(backend: { id: string; name: string; type: string; base_url?: string; drive_models_root?: string }) {
+    await call('studio_save_backend', { backend });
+    await call('studio_update_settings', { settings: { active_backend_id: backend.id } });
+  }
+
+  it('updates a bounded status snapshot and reads it back in bootstrap and configuration', async () => {
+    expect(await readStatuses()).toEqual({});
+    expect((await call('studio_bootstrap')).structuredContent).toHaveProperty('backend_status', null);
+    const updated = await call('update_backend_status', {
+      backendId: 'manual', status: 'running', summary: '  正在运行  ', runtime: '  GPU  ', burn_rate: '  1.00/hr  ',
+      updated_at: '2000-01-01T00:00:00.000Z',
+    });
+    const { backend_id, ...status } = updated.structuredContent!;
+    expect(backend_id).toBe('manual');
+    expect(status).toEqual({
+      status: 'running', summary: '正在运行', runtime: 'GPU', burn_rate: '1.00/hr', source: 'agent',
+      updated_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/),
+    });
+    expect(status.updated_at).not.toBe('2000-01-01T00:00:00.000Z');
+    expect(await readStatuses()).toEqual({ manual: status });
+    const bootstrap = await call('studio_bootstrap');
+    expect(bootstrap.structuredContent).toHaveProperty('backend_status', status);
+    expect(Buffer.byteLength(JSON.stringify(bootstrap), 'utf8')).toBeLessThan(100_000);
+    expect((await call('get_studio_config')).structuredContent).toHaveProperty('backend_statuses', { manual: status });
+  });
+
+  it('cleans up deleted backend snapshots under the same lock as concurrent writes', async () => {
+    await call('studio_save_backend', { backend: { id: 'temp', name: 'Temp', type: 'manual', launch_url: 'https://example.test/launch' } });
+    await call('update_backend_status', { backendId: 'temp', status: 'stopped', summary: '已停止', source: 'user' });
+    const updateActive = await call('update_backend_status', { backendId: 'manual', status: 'ready', summary: '已就绪' });
+    const [deleted] = await Promise.all([
+      call('studio_delete_backend', { id: 'temp' }),
+      client.callTool({ name: 'update_backend_status', arguments: { backendId: 'temp', status: 'error', summary: '探测失败' } }),
+    ]);
+    expect(deleted.structuredContent).toEqual({ id: 'temp', deleted: true });
+    const { backend_id, ...remaining } = updateActive.structuredContent!;
+    expect(await readStatuses()).toEqual({ [String(backend_id)]: remaining });
+    expect(await client.callTool({ name: 'update_backend_status', arguments: {
+      backendId: 'temp', status: 'ready', summary: '已就绪',
+    } })).toMatchObject({ isError: true, structuredContent: { error: { code: 'unknown_backend' } } });
+    expect((await call('get_studio_config')).structuredContent).toHaveProperty('backend_statuses', { manual: remaining });
+  });
+
+  it('rejects a status update that would push bootstrap over budget before writing the snapshot', async () => {
+    const store = new StudioStore(temp());
+    await store.updateRegistry(({ styles, workflows }) => {
+      for (const style of styles) style.prompt_guide = 'a'.repeat(15_000);
+      styles.push({ ...styles[0], id: 'padding', prompt_guide: '' });
+      const starter = workflows[0];
+      if (starter.mode !== 'comfy_api') throw new Error('Expected starter API graph');
+      starter.raw_api_json['1'].inputs.test_padding = 'x'.repeat(100_000);
+    });
+    const bytes = Buffer.byteLength(JSON.stringify(await call('studio_bootstrap')), 'utf8');
+    await store.updateRegistry(({ styles }) => {
+      styles.at(-1)!.prompt_guide = 'b'.repeat(99_990 - bytes);
+    });
+    const result = await client.callTool({ name: 'update_backend_status', arguments: {
+      backendId: 'manual', status: 'running', summary: '正在运行',
+    } });
+    expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: 'bootstrap_too_large' } } });
+    expect(await readStatuses()).toEqual({});
+    expect((await call('studio_bootstrap')).structuredContent).toHaveProperty('backend_status', null);
+  });
+
+  it.each([
+    { status: 'online' }, { summary: '   ' }, { summary: 'a'.repeat(241) },
+    { runtime: 'a'.repeat(121) }, { burn_rate: 'a'.repeat(65) }, { source: 'other' },
+  ])('rejects invalid status fields %o without overwriting the file', async (invalid) => {
+    const result = await client.callTool({ name: 'update_backend_status', arguments: {
+      backendId: 'manual', status: 'ready', summary: '已就绪', ...invalid,
+    } });
+    expect(result.isError).toBe(true);
+    expect(await readStatuses()).toEqual({});
+  });
+
+  it.each([
+    ['http_comfy', 200, 'ready', 'http://localhost:8188/system_stats'],
+    ['cloud_api', 503, 'error', 'https://example.test/health?configured=1'],
+    ['cloud_api', 302, 'error', 'https://example.test/health?configured=1'],
+  ] as const)('manually probes %s with HTTP %s and records %s', async (type, http_status, status, target) => {
+    const base_url = type === 'http_comfy' ? 'http://localhost:8188/comfy/path' : 'https://example.test/health?configured=1';
+    await activateBackend({ id: 'http-test', name: 'HTTP test', type, base_url });
+    fetchImpl.mockResolvedValueOnce(new Response('private response body', { status: http_status, headers: { Location: 'https://example.test/redirect' } }));
+    const result = (await call('studio_probe_backend')).structuredContent!;
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(new URL(target), expect.objectContaining({
+      method: 'GET', redirect: 'manual', signal: expect.any(AbortSignal),
+    }));
+    expect(result).toEqual({ backend_id: 'http-test', status, http_status, latency_ms: expect.any(Number),
+      summary: expect.stringContaining(`HTTP ${http_status}`), updated_at: expect.any(String) });
+    expect(result.summary).not.toContain('private response body');
+    expect(await readStatuses()).toEqual({ 'http-test': { status, summary: result.summary, updated_at: result.updated_at, source: 'http_probe' } });
+    expect((await call('studio_bootstrap')).structuredContent).toHaveProperty('backend_status', (await readStatuses())['http-test']);
+  });
+
+  it.each([
+    [new DOMException('private timeout details', 'TimeoutError'), '连接超时 (5s)'],
+    [new TypeError('private network details'), '连接失败'],
+  ])('records a sanitized error for %s', async (error, summary) => {
+    await activateBackend({ id: 'http-test', name: 'HTTP test', type: 'cloud_api', base_url: 'https://example.test/health' });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      fetchImpl.mockRejectedValueOnce(error);
+      const result = (await call('studio_probe_backend', { backendId: 'http-test' })).structuredContent!;
+      expect(timeout).toHaveBeenCalledWith(5000);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({ backend_id: 'http-test', status: 'error', summary, latency_ms: expect.any(Number), updated_at: expect.any(String) });
+      expect(await readStatuses()).toEqual({ 'http-test': { status: 'error', summary, updated_at: result.updated_at, source: 'http_probe' } });
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it('rejects disabled, delegated and unconfigured backends before fetching', async () => {
+    await expect(probeHttpBackend({ id: 'disabled', name: 'Disabled', type: 'cloud_api', enabled: false, base_url: 'http://example.test' }, fetchImpl))
+      .rejects.toMatchObject({ code: 'backend_disabled' });
+    expect(await client.callTool({ name: 'studio_probe_backend', arguments: {} }))
+      .toMatchObject({ isError: true, structuredContent: { error: { code: 'probe_not_supported' } } });
+    await activateBackend({ id: 'unconfigured', name: 'Unconfigured', type: 'cloud_api' });
+    expect(await client.callTool({ name: 'studio_probe_backend', arguments: {} }))
+      .toMatchObject({ isError: true, structuredContent: { error: { code: 'invalid_base_url' } } });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await readStatuses()).toEqual({});
+  });
+
+  it('discards a probe result if its endpoint changed while the request was in flight', async () => {
+    const backend = { id: 'http-test', name: 'HTTP test', type: 'cloud_api', base_url: 'https://example.test/old' };
+    await activateBackend(backend);
+    const response = Promise.withResolvers<Response>();
+    fetchImpl.mockReturnValueOnce(response.promise);
+    const probe = client.callTool({ name: 'studio_probe_backend', arguments: { backendId: backend.id } });
+    try {
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+      await call('studio_save_backend', { backend: { ...backend, base_url: 'https://example.test/new' } });
+    } finally {
+      response.resolve(new Response(null, { status: 200 }));
+    }
+    expect(await probe).toMatchObject({ isError: true, structuredContent: { error: { code: 'backend_changed' } } });
+    expect(await readStatuses()).toEqual({});
+  });
+
+  it('rejects a probe for a previously active backend before sending an HTTP request', async () => {
+    await activateBackend({ id: 'http-test', name: 'HTTP test', type: 'cloud_api', base_url: 'https://example.test/health' });
+    await call('studio_update_settings', { settings: { active_backend_id: 'manual' } });
+    const result = await client.callTool({ name: 'studio_probe_backend', arguments: { backendId: 'http-test' } });
+    expect(result).toMatchObject({ isError: true, structuredContent: { error: {
+      code: 'backend_changed', message: '当前活动后端已切换，请刷新后再试。',
+    } } });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('does not save a probe if another panel switches the active backend in flight', async () => {
+    await activateBackend({ id: 'http-test', name: 'HTTP test', type: 'cloud_api', base_url: 'https://example.test/health' });
+    const response = Promise.withResolvers<Response>();
+    fetchImpl.mockReturnValueOnce(response.promise);
+    const probe = client.callTool({ name: 'studio_probe_backend', arguments: {} });
+    try {
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+      await call('studio_update_settings', { settings: { active_backend_id: 'manual' } });
+    } finally {
+      response.resolve(new Response(null, { status: 200 }));
+    }
+    expect(await probe).toMatchObject({ isError: true, structuredContent: { error: { code: 'backend_changed' } } });
+    expect(await readStatuses()).toEqual({});
+  });
+
+  it('preserves a newer stopped snapshot when the pending HTTP request reports ready', async () => {
+    await activateBackend({ id: 'http-test', name: 'HTTP test', type: 'cloud_api', base_url: 'https://example.test/health' });
+    await call('update_backend_status', { backendId: 'http-test', status: 'running', summary: '运行中' });
+    const response = Promise.withResolvers<Response>();
+    fetchImpl.mockReturnValueOnce(response.promise);
+    const probe = call('studio_probe_backend', { backendId: 'http-test' });
+    let stopped;
+    try {
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+      stopped = await call('update_backend_status', { backendId: 'http-test', status: 'stopped', summary: '已停止', burn_rate: '0.00/hr' });
+    } finally {
+      response.resolve(new Response(null, { status: 200 }));
+    }
+    expect((await probe).structuredContent).toMatchObject({ backend_id: 'http-test', stale: true });
+    const { backend_id, ...entry } = stopped.structuredContent;
+    expect(await readStatuses()).toEqual({ [String(backend_id)]: entry });
+    expect((await call('studio_bootstrap')).structuredContent).toHaveProperty('backend_status', entry);
+  });
+
+  it.each([
+    ['base_url', { type: 'cloud_api', base_url: 'https://example.test/old' }, { type: 'cloud_api', base_url: 'https://example.test/new' }],
+    ['type', { type: 'cloud_api', base_url: 'https://example.test/old' }, { type: 'http_comfy', base_url: 'https://example.test/old' }],
+    ['drive_models_root', { type: 'colab_drive', drive_models_root: '/old/models' }, { type: 'colab_drive', drive_models_root: '/new/models' }],
+  ])('clears an existing snapshot when %s changes', async (_field, before, after) => {
+    const identity = { id: 'editable', name: 'Editable' };
+    await activateBackend({ ...identity, ...before });
+    await call('update_backend_status', { backendId: identity.id, status: 'ready', summary: '已就绪' });
+    await call('studio_save_backend', { backend: { ...identity, ...before, name: 'Renamed' } });
+    expect((await readStatuses()).editable).toMatchObject({ status: 'ready' });
+    await call('studio_save_backend', { backend: { ...identity, ...after } });
+    expect(await readStatuses()).toEqual({});
+    expect((await call('studio_bootstrap')).structuredContent).toHaveProperty('backend_status', null);
+  });
+
+  it('opens with empty arguments and bootstraps the full initial registry without image data', async () => {
+    expect((await call('open_studio')).structuredContent).toMatchObject({
+      active_backend: { id: 'manual' }, counts: { workflows: 1, styles: 6 },
+      health: { output_dir_available: true, local_loras_dir_available: true },
+    });
+    const result = await call('studio_bootstrap');
+    const wire = JSON.stringify(result);
+    const bytes = Buffer.byteLength(wire, 'utf8');
+    console.info(`studio_bootstrap CallToolResult: ${bytes} bytes`);
+    expect(bytes).toBeLessThan(100_000);
+    expect(wire).not.toMatch(/data:image|;base64,/i);
+    expect(result.structuredContent).toMatchObject({
+      registry: { schema_version: 1, styles: expect.arrayContaining([expect.objectContaining({ id: 'style_french_watercolor' })]) },
+      active_backend: { id: 'manual' }, inventory: { character_loras: [] },
+      counts: { workflows: 1, styles: 6 },
+    });
+  });
+
+  it('keeps CWD images and characters out of the optional empty paths, and resolves a registered built-in cover', async () => {
+    const cwdFixture = await mkdtemp(resolve('studio-auth-test-'));
+    try {
+      const image = join(cwdFixture, 'private.webp');
+      const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#224466' } }).webp().toBuffer();
+      await writeFile(image, png);
+      await writeFile(join(cwdFixture, 'private-character.safetensors'), '');
+      const covers = join(temp(), 'assets', 'covers');
+      await mkdir(covers, { recursive: true });
+      await writeFile(join(covers, 'french_watercolor.webp'), png);
+      await call('studio_update_settings', { settings: { local_loras_dir: '', k2_plugin_dir: '' } });
+      expect((await call('open_studio')).structuredContent).toMatchObject({
+        health: { local_loras_dir_available: false, k2_plugin_dir_available: false },
+      });
+      expect((await call('studio_list_characters')).structuredContent).toMatchObject({ items: [], total: 0 });
+      const cover = 'builtin://covers/french_watercolor.webp';
+      expect((await call('studio_get_thumbnail', { paths: [image, cover] })).structuredContent).toMatchObject({
+        items: [{ ok: false, path: image, error: 'path_not_allowed' }, { ok: true, path: cover, dataUrl: expect.stringMatching(/^data:image\/webp;/) }],
+      });
+    } finally {
+      await rm(cwdFixture, { recursive: true, force: true });
+    }
+  });
+
+  it('imports the built-in preset pack without replacing user records unless requested', async () => {
+    const packId = 'krea2_advanced';
+    const list = async () => (await call('studio_list_preset_packs')).structuredContent;
+    const install = async (overwrite?: boolean) => (await call('studio_install_preset_pack', { packId, overwrite })).structuredContent;
+    expect(await list()).toMatchObject({ packs: [{
+      id: packId, installed: false, counts: { engines: 1, workflows: 7, styles: 9 },
+      required_loras: expect.arrayContaining([expect.objectContaining({
+        path: expect.stringMatching(/^Krea\//), workflow_ids: expect.arrayContaining(['krea2_auroral']),
+      })]),
+    }] });
+    const store = new StudioStore(temp());
+    const { registry: initial } = await store.initialize();
+    await store.updateRegistry((registry) => {
+      registry.engines.push({ ...registry.engines[0], id: 'krea2_turbo', family: 'krea2', name: 'User custom engine' });
+    });
+    const first = await install();
+    expect(first).toMatchObject({
+      installed: true, conflicts: [], counts: {
+        engines: { added: 0, updated: 0, skipped: 1 },
+        workflows: { added: 7, updated: 0, skipped: 0 }, styles: { added: 9, updated: 0, skipped: 0 },
+      },
+    });
+    expect(await list()).toMatchObject({ packs: [{ installed: true, required_loras: first.required_loras }] });
+    const { registry } = await store.initialize();
+    expect(registry.settings).toEqual(initial.settings);
+    expect(registry.styles.slice(0, 6)).toEqual(initial.styles);
+    expect(registry.engines[1].name).toBe('User custom engine');
+    expect(registry.styles.find(({ id }) => id === 'style_auroral')).toMatchObject({ cover_image: null, tags: expect.arrayContaining(['需额外LoRA']) });
+    expect(registry.workflows.find(({ id }) => id === 'krea2_raw')).toMatchObject({ loras: [] });
+    expect(await install()).toMatchObject({ counts: {
+      engines: { added: 0, updated: 0, skipped: 1 },
+      workflows: { added: 0, updated: 0, skipped: 7 }, styles: { added: 0, updated: 0, skipped: 9 },
+    } });
+    expect((await store.initialize()).registry).toEqual(registry);
+    expect(await install(true)).toMatchObject({ counts: { engines: { updated: 1 }, workflows: { updated: 0 }, styles: { updated: 0 } } });
+    expect((await store.initialize()).registry.engines[1]).toMatchObject({ core_models: { hf_repo: 'Comfy-Org/Krea-2' } });
+    const unknown = await client.callTool({ name: 'studio_install_preset_pack', arguments: { packId: 'unknown' } });
+    expect(unknown).toMatchObject({ isError: true, structuredContent: { error: { code: 'unknown_preset_pack' } } });
+  });
+
+  it('blocks preset-pack dependencies when a user engine reserves the ID with a different family', async () => {
+    const colliding = { id: 'krea2_turbo', name: 'User engine', family: 'flux', core_models: {}, aspect_resolutions: {} };
+    await call('studio_save_engine', { engine: colliding });
+    const store = new StudioStore(temp());
+    const { registry: original } = await store.initialize();
+    const packId = 'krea2_advanced';
+    const { structuredContent } = await call('studio_install_preset_pack', { packId });
+    expect(structuredContent).toMatchObject({
+      installed: false, conflicts: [expect.stringMatching(/krea2_turbo.*flux.*krea2/)],
+      counts: { engines: { skipped: 1 }, workflows: { skipped: 7, added: 0 }, styles: { skipped: 9, added: 0 } },
+    });
+    expect((await call('studio_list_preset_packs')).structuredContent).toMatchObject({ packs: [{ id: packId, installed: false }] });
+    expect((await store.initialize()).registry).toEqual(original);
+    const overwrite = await call('studio_install_preset_pack', { packId, overwrite: true });
+    expect(overwrite.structuredContent).toMatchObject({ installed: true, conflicts: [], counts: { engines: { updated: 1 } } });
+    await call('studio_save_engine', { engine: colliding });
+    expect((await call('studio_list_preset_packs')).structuredContent).toMatchObject({ packs: [{ id: packId, installed: false }] });
+  });
+
+  it('skips pack styles whose workflow ID is reserved on a different engine', async () => {
+    const workflow = { id: 'krea2_auroral', name: 'Personal workflow', mode: 'template', preset_key: 'custom', engine_id: 'universal_comfy' };
+    await call('studio_save_workflow', { workflow });
+    const install = (await call('studio_install_preset_pack', { packId: 'krea2_advanced' })).structuredContent;
+    expect(install).toMatchObject({ installed: false, counts: { workflows: { skipped: 1 }, styles: { added: 8, skipped: 1 } } });
+    expect((await call('studio_get_workflow', { id: workflow.id })).structuredContent).toEqual({ workflow });
+  });
+
+  it('rolls back preset merges that would exceed the bootstrap budget', async () => {
+    const store = new StudioStore(temp());
+    await store.updateRegistry(({ styles }) => {
+      for (const style of styles) style.prompt_guide = 'x'.repeat(15_000);
+    });
+    const registryPath = join(temp(), 'studio_registry.json');
+    const previous = await readFile(registryPath, 'utf8');
+    const install = await client.callTool({ name: 'studio_install_preset_pack', arguments: { packId: 'krea2_advanced' } });
+    expect(install).toMatchObject({ isError: true, structuredContent: { error: { code: 'bootstrap_too_large' } } });
+    expect(await readFile(registryPath, 'utf8')).toBe(previous);
+  });
+
+  it('round-trips CRUD, settings and isolated remote inventory with reference checks', async () => {
+    const engine = { id: 'test-engine', name: '测试底模', family: 'flux', core_models: { unet: 'flux.safetensors' }, aspect_resolutions: { '4:5': [800, 1000] } };
+    const backend = { id: 'test-backend', name: '测试后端', type: 'manual', enabled: true };
+    const workflow = { id: 'test-workflow', name: '测试工作流', mode: 'template', engine_id: engine.id, preset_key: 'raw' };
+    const style = { id: 'test-style', name: '测试风格', workflow_id: workflow.id, engine_id: engine.id, default_aspect: '4:5', enable_trigger: false, tags: ['测试'], prompt_guide: 'Fine paper and ink.' };
+    await call('studio_save_engine', { engine });
+    await call('studio_save_backend', { backend });
+    await call('studio_save_workflow', { workflow });
+    await call('studio_save_style', { style });
+    await call('studio_save_style', { style: { ...style, name: '更新后的风格' } });
+    await call('studio_update_settings', { settings: { active_backend_id: backend.id, default_pre_gen_ask: true } });
+    expect((await new StudioStore(temp()).initialize()).registry.settings).toMatchObject({
+      local_loras_dir: temp(), k2_plugin_dir: temp(),
+    });
+    await call('update_remote_inventory', { backendId: backend.id, inventory: { character_loras: ['角色lora\\原创故事\\新角色.safetensors'] } });
+    await call('update_remote_inventory', { backendId: backend.id, inventory: { style_loras: ['style.safetensors'] } });
+    const config = (await call('get_studio_config')).structuredContent;
+    expect(config).toMatchObject({
+      registry: {
+        settings: { active_backend_id: backend.id, default_pre_gen_ask: true },
+        engines: expect.arrayContaining([expect.objectContaining(engine)]),
+        backends: expect.arrayContaining([expect.objectContaining(backend)]),
+        workflows: expect.arrayContaining([expect.objectContaining(workflow)]),
+        styles: expect.arrayContaining([expect.objectContaining({ ...style, name: '更新后的风格' })]),
+      },
+      remote_inventory: {
+        [backend.id]: { character_loras: ['角色lora/原创故事/新角色.safetensors'], style_loras: ['style.safetensors'] },
+      },
+    });
+    const refError = await client.callTool({ name: 'studio_delete_workflow', arguments: { id: workflow.id } });
+    expect(refError).toMatchObject({ isError: true, structuredContent: { error: { code: 'validation_failed' } } });
+    await call('studio_delete_style', { id: style.id });
+    await call('studio_delete_workflow', { id: workflow.id });
+    await call('studio_delete_engine', { id: engine.id });
+    await call('studio_update_settings', { settings: { active_backend_id: 'manual' } });
+    await call('studio_delete_backend', { id: backend.id });
+    const { registry, remoteInventory } = await new StudioStore(temp()).initialize();
+    expect([registry.styles.length, registry.workflows.length, registry.engines.length, registry.backends.length]).toEqual([6, 1, 1, 3]);
+    expect(registry.settings).toMatchObject({ active_backend_id: 'manual', default_pre_gen_ask: true });
+    expect(Object.hasOwn(remoteInventory, backend.id)).toBe(false);
+    await call('studio_save_backend', { backend });
+    await call('studio_update_settings', { settings: { active_backend_id: backend.id } });
+    expect((await call('studio_bootstrap')).structuredContent).toMatchObject({
+      inventory: { core_models: [], style_loras: [], character_loras: [] },
+    });
+  });
+
+  it('inspects and imports a ComfyUI graph with lossless round-trip persistence', async () => {
+    const report = (await call('studio_inspect_comfy_api', { raw_api_json: JSON.stringify(comfyGraph) })).structuredContent;
+    expect(report).toMatchObject({ suggested_mapping: { prompt_node_id: '8', prompt_field: 'text' } });
+    const workflow = { id: 'comfy-workflow', name: '导入工作流', engine_id: 'universal_comfy', mode: 'comfy_api',
+      raw_api_json: comfyGraph, node_mapping: { prompt_node_id: '8', prompt_field: 'text', negative_prompt_node_id: '4', save_node_id: '16' } };
+    await call('studio_import_comfy_api', { ...workflow, raw_api_json: JSON.stringify(comfyGraph) });
+    const persisted = JSON.parse(await readFile(join(temp(), 'studio_registry.json'), 'utf8'));
+    expect(persisted.workflows).toContainEqual(workflow);
+    expect((await new StudioStore(temp()).initialize()).registry.workflows).toContainEqual(workflow);
+  });
+
+  it('keeps bootstrap usable when workflow graphs exceed its budget or contain inline images', async () => {
+    const largeGraph = { ...comfyGraph, '90': { class_type: 'CustomNode', inputs: { description: 'a'.repeat(110_000) } } };
+    const inlineGraph = { ...comfyGraph, '90': { class_type: 'LoadImageBase64', inputs: { image: 'data:image/png;base64,YQ==' } } };
+    const fields = { engine_id: 'universal_comfy', node_mapping: { prompt_node_id: '8', prompt_field: 'text' } };
+    const importGraph = (id: string, graph: typeof largeGraph | typeof inlineGraph) =>
+      call('studio_import_comfy_api', { ...fields, id, name: id, raw_api_json: graph });
+    await importGraph('inline-graph', inlineGraph);
+    const inline = await call('studio_bootstrap');
+    expect(/data:image|;base64,/i.test(JSON.stringify(inline))).toBe(false);
+    expect(inline.structuredContent).toMatchObject({ omitted_workflow_ids: ['inline-graph'] });
+
+    await importGraph('large-graph', largeGraph);
+    const result = await call('studio_bootstrap');
+    expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThan(100_000);
+    expect(result.structuredContent).toMatchObject({
+      omitted_workflow_ids: ['starter_t2i', 'inline-graph', 'large-graph'],
+      registry: { workflows: expect.arrayContaining([
+        { id: 'large-graph', name: 'large-graph', mode: 'comfy_api', ...fields },
+      ]) },
+    });
+    expect((await call('get_studio_config')).structuredContent).toMatchObject({ omitted_workflow_ids: ['starter_t2i', 'inline-graph', 'large-graph'] });
+    expect((await call('studio_get_workflow', { id: 'large-graph' })).structuredContent).toMatchObject({
+      workflow: { id: 'large-graph', raw_api_json: largeGraph },
+    });
+    const inlineRead = await client.callTool({ name: 'studio_get_workflow', arguments: { id: 'inline-graph' } });
+    expect(inlineRead).toMatchObject({ isError: true, structuredContent: { error: { code: 'inline_image' } } });
+    expect(JSON.stringify(inlineRead)).not.toContain('data:image');
+    const store = new StudioStore(temp());
+    await store.updateRegistry(({ workflows }) => {
+      const graph = workflows.find(({ id }) => id === 'large-graph');
+      if (graph?.mode !== 'comfy_api') throw new Error('Expected the imported graph');
+      graph.raw_api_json['90'].inputs.description = 'x'.repeat(1024 * 1024);
+    });
+    const oversized = await client.callTool({ name: 'studio_get_workflow', arguments: { id: 'large-graph' } });
+    expect(oversized).toMatchObject({ isError: true, structuredContent: { error: { code: 'workflow_too_large' } } });
+    expect(JSON.stringify(oversized).length).toBeLessThan(1024);
+  });
+
+  it('authorizes each thumbnail against canonical directories and exact registered covers before caching', async () => {
+    const gallery = join(temp(), 'gallery');
+    const loras = join(temp(), 'loras');
+    const near = join(temp(), 'gallery-neighbor');
+    await Promise.all([gallery, loras, near].map((dir) => mkdir(dir)));
+    await call('studio_update_settings', { settings: { output_dir: gallery, local_loras_dir: loras } });
+    const galleryImage = join(gallery, 'allowed.png');
+    const loraImage = join(loras, 'allowed.png');
+    const unlisted = join(near, 'unlisted.png');
+    const cover = join(near, 'cover.png');
+    const escaped = join(gallery, 'neighbor');
+    await symlink(near, escaped, process.platform === 'win32' ? 'junction' : 'dir');
+    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#222222' } }).png().toBuffer();
+    await Promise.all([galleryImage, loraImage, unlisted, cover].map((path) => writeFile(path, png)));
+    const refused = { ok: false, path: unlisted, error: 'path_not_allowed' };
+    expect((await call('studio_get_thumbnail', { path: unlisted })).structuredContent).toEqual(refused);
+    expect(await readdir(temp())).not.toContain('cache');
+    await call('studio_save_style', { style: {
+      id: 'cover', name: 'Cover', workflow_id: 'starter_t2i', engine_id: 'universal_comfy',
+      default_aspect: '1:1', enable_trigger: false, tags: [], prompt_guide: '', cover_image: cover,
+    } });
+    const linked = join(escaped, 'unlisted.png');
+    expect((await call('studio_get_thumbnail', { paths: [galleryImage, loraImage, unlisted, cover, linked] })).structuredContent).toMatchObject({
+      items: [
+        { ok: true, path: galleryImage }, { ok: true, path: loraImage }, refused,
+        { ok: true, path: cover }, { ok: false, path: linked, error: 'path_not_allowed' },
+      ],
+    });
+    await call('studio_delete_style', { id: 'cover' });
+    expect((await call('studio_get_thumbnail', { path: cover })).structuredContent).toEqual({ ok: false, path: cover, error: 'path_not_allowed' });
+  });
+
+  it('bounds handler errors in UTF-8 bytes and keeps validation errors small', async () => {
+    const key = '猫'.repeat(12_000);
+    const inventoryPath = join(temp(), 'remote_inventory.json');
+    await writeFile(inventoryPath, JSON.stringify({ [key]: {} }), 'utf8');
+    const result = await client.callTool({ name: 'get_studio_config', arguments: {} });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ error: { code: 'studio_error' } });
+    const text = result.content[0];
+    expect(text.type).toBe('text');
+    if (text.type !== 'text') throw new Error('expected error text');
+    expect(Buffer.byteLength(text.text, 'utf8')).toBeLessThanOrEqual(2_048);
+    const invalid = await client.callTool({ name: 'studio_inspect_comfy_api', arguments: { raw_api_json: { [key]: [] } } });
+    expect(invalid.isError).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(invalid), 'utf8')).toBeLessThan(16_384);
+  });
+
+  it('rejects an over-budget registry before writing and acknowledges inventory updates with counts', async () => {
+    const newBackend = { id: 'archive', name: 'Archive', type: 'manual', enabled: true };
+    await call('studio_save_backend', { backend: newBackend });
+    const files = Array.from({ length: 900 }, (_, i) => `${i}-${'m'.repeat(130)}.safetensors`);
+    const ack = await call('update_remote_inventory', { backendId: newBackend.id, mode: 'replace', inventory: { character_loras: files } });
+    expect(ack.structuredContent).toEqual({ backend_id: 'archive', mode: 'replace', counts: {
+      core_models: 0, style_loras: 0, character_loras: 900,
+    }, updated_at: expect.any(String) });
+    expect(Buffer.byteLength(JSON.stringify(ack), 'utf8')).toBeLessThan(400);
+    const template = { name: 'Long style', workflow_id: 'starter_t2i', engine_id: 'universal_comfy',
+      default_aspect: '1:1', enable_trigger: false, tags: [], prompt_guide: '墨'.repeat(11_000) };
+    await call('studio_save_style', { style: { ...template, id: 'large-1' } });
+    await call('studio_save_style', { style: { ...template, id: 'large-2' } });
+    const registryPath = join(temp(), 'studio_registry.json');
+    const before = await readFile(registryPath, 'utf8');
+    const rejected = await client.callTool({ name: 'studio_save_style', arguments: { style: { ...template, id: 'large-3' } } });
+    expect(rejected).toMatchObject({ isError: true, structuredContent: { error: { code: 'bootstrap_too_large' } } });
+    expect(await readFile(registryPath, 'utf8')).toBe(before);
+    expect(Buffer.byteLength(JSON.stringify(await call('studio_bootstrap')), 'utf8')).toBeLessThan(100_000);
+  });
+
+  it('protects existing imports unless overwrite is explicit and validates mapped inputs', async () => {
+    const raw_api_json = { ...comfyGraph, '12': { class_type: 'RandomNoise', inputs: { noise_seed: 9 } } };
+    expect((await call('studio_inspect_comfy_api', { raw_api_json })).structuredContent).toMatchObject({
+      suggested_mapping: { seed_node_id: '12', seed_field: 'noise_seed' },
+    });
+    const fields = { id: 'imported', name: 'Original', engine_id: 'universal_comfy', raw_api_json,
+      node_mapping: { prompt_node_id: '8', prompt_field: 'text', seed_node_id: '12', seed_field: 'noise_seed' } };
+    await call('studio_import_comfy_api', fields);
+    const conflict = await client.callTool({ name: 'studio_import_comfy_api', arguments: { ...fields, name: 'Revised' } });
+    expect(conflict).toMatchObject({ isError: true, structuredContent: { error: { code: 'workflow_conflict' } } });
+    const getWorkflow = async () => (await call('studio_get_workflow', { id: fields.id })).structuredContent;
+    expect(await getWorkflow()).toMatchObject({ workflow: { name: 'Original', node_mapping: fields.node_mapping } });
+    await call('studio_import_comfy_api', { ...fields, name: 'Revised', overwrite: true });
+    expect(await getWorkflow()).toMatchObject({ workflow: { name: 'Revised', node_mapping: fields.node_mapping } });
+    for (const invalid of [{ prompt_field: 'missing' }, { seed_field: 'seed' }, { width_node_id: '8' },
+      { height_node_id: '42' }, { lora_chain_anchor_id: '12' }, { save_node_id: '8' }]) {
+      const result = await client.callTool({ name: 'studio_import_comfy_api', arguments: {
+        ...fields, overwrite: true, node_mapping: { ...fields.node_mapping, ...invalid },
+      } });
+      expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: 'validation_failed' } } });
+    }
+    expect(await getWorkflow()).toMatchObject({ workflow: { name: 'Revised', node_mapping: fields.node_mapping } });
+  });
+
+  it('pages characters while keeping categories global and bounding trigger text', async () => {
+    for (const [category, amount] of [['A', 61], ['B', 1]] as const) {
+      const folder = join(temp(), category);
+      await mkdir(folder);
+      await Promise.all(Array.from({ length: amount }, (_, i) => writeFile(join(folder, `char-${i}.safetensors`), 'fixture', 'utf8')));
+      await writeFile(join(folder, 'char-0.txt'), `keyword, ${'食'.repeat(8_000)}`, 'utf8');
+    }
+    type CharacterPage = { items: { trigger_summary: string }[] };
+    const first = (await call('studio_list_characters')).structuredContent as CharacterPage;
+    expect(first).toMatchObject({ total: 62, page: 1, pageSize: 60, hasMore: true, categories: ['A', 'B'], backendId: 'manual' });
+    expect(first.items).toHaveLength(60);
+    const second = (await call('studio_list_characters', { page: 2 })).structuredContent as CharacterPage;
+    expect(second).toMatchObject({ total: 62, page: 2, pageSize: 60, hasMore: false, categories: ['A', 'B'],
+      items: [{ category: 'A' }, { category: 'B', trigger_words: ['keyword'], trigger_summary: expect.stringContaining('keyword') }],
+    });
+    expect(second.items[1].trigger_summary.length).toBeLessThanOrEqual(400);
+    const tooMany = await client.callTool({ name: 'studio_list_characters', arguments: { pageSize: 201 } });
+    expect(tooMany.isError).toBe(true);
+  });
+});

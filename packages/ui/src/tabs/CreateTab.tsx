@@ -1,0 +1,240 @@
+import { ArrowUpRight, Check, ChevronDown, Copy, Paperclip, Search, TriangleAlert } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
+import { BackendControls } from '../components/BackendControls';
+import { Empty, ErrorNotice, Field, SectionHeader, Thumb } from '../components/ui';
+import type { StudioClient } from '../lib/client';
+import type { CharacterEntry, CharacterPage, Settings, StudioBootstrap, StudioHealth } from '../lib/contracts';
+import { ASPECTS, buildOrder, CHARACTER_STRENGTH, defaultAspect, resolveAspect, selectStyle, supportsAspect } from '../lib/order';
+import type { BackendAction, OrderDraft } from '../lib/order';
+import type { hostActions, SubmissionResult } from '../lib/host';
+import type { ThumbnailQueue } from '../lib/thumbnails';
+import { usePages } from '../lib/usePages';
+
+type Order = NonNullable<ReturnType<typeof buildOrder>>;
+type Category = { type: 'all' | 'none' } | { type: 'category'; name: string };
+const all: Category = { type: 'all' };
+const none: Category = { type: 'none' };
+
+export function CreateTab({
+  data, health, draft, setDraft, call, queue, host, saveSettings, onSubmit, copy,
+  inventoryStale, backendChanging, refreshing, retryBootstrap,
+  probeBackend, openLaunchPage, onBackendAction,
+}: {
+  data: StudioBootstrap; health?: StudioHealth; draft: OrderDraft; setDraft: Dispatch<SetStateAction<OrderDraft>>;
+  call: StudioClient; queue: ThumbnailQueue; host: ReturnType<typeof hostActions>;
+  saveSettings: (settings: Partial<Settings>) => Promise<boolean>;
+  onSubmit: (order: Order, attach: boolean, preferNew: boolean) => Promise<SubmissionResult>;
+  copy: (text: string) => Promise<void>;
+  inventoryStale: boolean; backendChanging: boolean; refreshing: boolean; retryBootstrap: () => Promise<void>;
+  probeBackend: (backendId: string) => Promise<void>; openLaunchPage: (url: string) => Promise<void>;
+  onBackendAction: (backendId: string, action: BackendAction) => Promise<void>;
+}) {
+  const { registry, inventory } = data;
+  const backendId = registry.settings.active_backend_id;
+  const backend = registry.backends.find(({ id }) => id === backendId);
+  const manual = backend?.type === 'manual';
+  const warnings = health ? [
+    !manual && !health.output_dir_available && '输出目录不可用',
+    registry.settings.local_loras_dir && !health.local_loras_dir_available && '本地 LoRA 目录不可用',
+  ].filter(Boolean) : [];
+  const [styleSearch, setStyleSearch] = useState('');
+  const [tag, setTag] = useState('');
+  const [characterSearch, setCharacterSearch] = useState('');
+  const [category, setCategory] = useState<Category>(all);
+  const [preferNew, setPreferNew] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [messageUnsupported, setMessageUnsupported] = useState(false);
+  const fetchCharacters = useCallback((page: number, signal: AbortSignal) =>
+    call('studio_list_characters', { page, pageSize: 36, backendId }, { signal }), [call, backendId, registry.settings.local_loras_dir]);
+  const characters = usePages<CharacterEntry, CharacterPage>(fetchCharacters);
+  const engine = registry.engines.find(({ id }) => id === draft.engineId);
+  const workflows = registry.workflows.filter(({ engine_id }) => engine_id === engine?.id);
+  const resolutions = engine?.aspect_resolutions ?? {};
+  const aspect = resolveAspect(draft.aspect, workflows.find(({ id }) => id === draft.workflowId), resolutions);
+  const order = buildOrder({ ...draft, aspect }, registry, inventoryStale ? null : inventory.character_loras,
+    characters.page?.backendId === backendId ? characters.items : []);
+  const tags = [...new Set(registry.styles.flatMap((style) => style.tags))];
+  const visibleStyles = registry.styles.filter((style) =>
+    (!tag || style.tags.includes(tag)) && [style.name, ...style.tags].some((value) => includes(value, styleSearch)));
+  const visibleCharacters = category.type === 'none' ? [] : characters.items.filter((character) =>
+    (category.type !== 'category' || character.category === category.name)
+    && [character.name, character.trigger_summary, character.model_name ?? ''].some((value) => includes(value, characterSearch)));
+  const canMessage = host.canMessage && !messageUnsupported;
+  const global = host.surface === 'global';
+  const canSubmit = Boolean(order) && !backendChanging && !sending;
+  const aspectOptions = [...new Set<string>([...ASPECTS, ...Object.keys(resolutions), aspect])];
+  const update = (patch: Partial<OrderDraft>) => setDraft((current) => ({ ...current, ...patch }));
+
+  useEffect(() => { setMessageUnsupported(false); }, [host]);
+
+  async function submit(attach: boolean) {
+    if (!order || !canSubmit) return;
+    setSending(true);
+    try {
+      const result = await onSubmit(order, attach, global || preferNew);
+      if (!attach && result === 'unsupported') setMessageUnsupported(true);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function toggleCharacter(character: CharacterEntry) {
+    setDraft((current) => {
+      const selected = current.characters.some(({ lora_rel }) => lora_rel === character.lora_rel);
+      if (!selected && current.characters.length >= 2) return current;
+      return { ...current, characters: selected ? current.characters.filter(({ lora_rel }) => lora_rel !== character.lora_rel)
+        : [...current.characters, { name: character.name, lora_rel: character.lora_rel, strength: CHARACTER_STRENGTH }] };
+    });
+  }
+
+  return <>
+    <div className="selector-bar">
+      <Field label="执行后端"><select value={backendId} disabled={backendChanging}
+        onChange={(event) => void saveSettings({ active_backend_id: event.target.value })}>
+        {!registry.backends.some(({ id, enabled }) => id === backendId && enabled) && <option value={backendId}>{backendId}</option>}
+        {registry.backends.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+      </select></Field>
+      <Field label="底模引擎"><select value={engine?.id ?? ''} onChange={(event) => {
+        const selected = registry.engines.find(({ id }) => id === event.target.value);
+        const workflow = registry.workflows.find(({ engine_id }) => engine_id === selected?.id);
+        update({ engineId: selected?.id ?? '', workflowId: workflow?.id ?? '', styleId: null,
+          aspect: resolveAspect(aspect, workflow, selected?.aspect_resolutions) });
+      }}>
+        {!engine && <option value="">选择引擎</option>}
+        {registry.engines.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+      </select></Field>
+      <Field label="工作流"><select value={workflows.some(({ id }) => id === draft.workflowId) ? draft.workflowId : ''}
+        onChange={(event) => {
+          const workflow = workflows.find(({ id }) => id === event.target.value);
+          update({ workflowId: workflow?.id ?? '', styleId: null, aspect: defaultAspect(workflow, engine?.aspect_resolutions) });
+        }}>
+        <option value="" disabled>选择工作流</option>
+        {workflows.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+      </select></Field>
+    </div>
+    {backend && <BackendControls key={backend.id} backend={backend}
+      snapshot={data.active_backend.id === backend.id ? data.backend_status : null} global={global}
+      backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
+      probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction} />}
+    {inventoryStale && <div className="notice warning" role="status">
+      后端同步状态待刷新。 <button className="button text-button" disabled={refreshing || backendChanging}
+        onClick={() => void retryBootstrap()}>{refreshing ? '正在刷新…' : '重试刷新'}</button>
+    </div>}
+    {warnings.length > 0 &&
+      <p className="notice warning"><TriangleAlert size={16} aria-hidden="true" />
+        {warnings.join(' · ')}。可在「后端与路径」修改。</p>}
+    <div className="create-layout">
+      <div className="create-library">
+        <section className="section">
+          <SectionHeader title="画风卡片">
+            {draft.styleId && <button className="button text-button" onClick={() => update({ styleId: null })}>清除画风</button>}
+          </SectionHeader>
+          <div className="filters">
+            <label className="search"><Search size={15} aria-hidden="true" /><input type="search" aria-label="搜索画风"
+              placeholder="搜索画风或标签" value={styleSearch} onChange={(event) => setStyleSearch(event.target.value)} /></label>
+            <select aria-label="画风标签" value={tags.includes(tag) ? tag : ''} onChange={(event) => setTag(event.target.value)}>
+              <option value="">全部标签</option>{tags.map((value) => <option key={value}>{value}</option>)}
+            </select>
+          </div>
+          {visibleStyles.length ? <div className="card-grid style-grid">
+            {visibleStyles.map((style) => <button key={style.id} className="card" aria-pressed={style.id === draft.styleId}
+              onClick={() => setDraft((current) => selectStyle(current, style, registry))}>
+              <Thumb queue={queue} path={style.cover_image} />
+              <span className="card-copy"><strong>{style.name}</strong>
+                <small>{style.tags.join(' · ') || style.default_aspect}</small></span>
+            </button>)}
+          </div> : <Empty>{registry.styles.length ? '没有匹配的画风。' : '可在管理页创建第一张画风卡片。'}</Empty>}
+        </section>
+        <section className="section">
+          <SectionHeader title="角色"><span className="muted">{draft.characters.length} / 2</span></SectionHeader>
+          <div className="pills" aria-label="角色分类">
+            <button className="pill" aria-pressed={category.type === 'all'} onClick={() => setCategory(all)}>全部</button>
+            {(characters.page?.categories ?? []).map((name) => <button key={name} className="pill"
+              aria-pressed={category.type === 'category' && category.name === name}
+              onClick={() => setCategory({ type: 'category', name })}>{name}</button>)}
+            <button className="pill" aria-pressed={category.type === 'none'}
+              onClick={() => { setCategory(none); update({ characters: [] }); }}>无角色</button>
+          </div>
+          {draft.characters.length > 0 && <div className="selected-characters">
+            {draft.characters.map((item) => <div className="selected-character" key={item.lora_rel}>
+              <Field label={`${item.name} · 强度 ${item.strength.toFixed(2)}`}>
+                <input type="range" min="0.1" max="1.5" step="0.01" value={item.strength}
+                  onChange={(event) => {
+                    const strength = Number(event.target.value);
+                    setDraft((current) => ({ ...current, characters: current.characters.map((entry) =>
+                      entry.lora_rel === item.lora_rel ? { ...entry, strength } : entry) }));
+                  }} />
+              </Field>
+              <button className="button text-button" aria-label={`移除${item.name}`}
+                onClick={() => update({ characters: draft.characters.filter(({ lora_rel }) => lora_rel !== item.lora_rel) })}>移除</button>
+            </div>)}
+          </div>}
+          {category.type !== 'none' && <>
+            <label className="search"><Search size={15} aria-hidden="true" /><input type="search" aria-label="搜索角色"
+              placeholder="搜索角色或触发词" value={characterSearch} onChange={(event) => setCharacterSearch(event.target.value)} /></label>
+            {characters.error && <ErrorNotice>{characters.error} <button className="button text-button" onClick={characters.refresh}>重试</button></ErrorNotice>}
+            {visibleCharacters.length > 0 && <div className="card-grid character-grid">
+              {visibleCharacters.map((character) => {
+                const selected = draft.characters.some(({ lora_rel }) => lora_rel === character.lora_rel);
+                return <button className="card character-card" key={character.lora_rel} aria-pressed={selected}
+                  disabled={!selected && draft.characters.length >= 2} title={character.trigger_summary || character.name}
+                  onClick={() => toggleCharacter(character)}>
+                  <Thumb queue={queue} path={character.preview_path} />
+                  <span className="card-copy"><strong>{character.name}</strong>
+                    <small className="trigger-preview">{character.trigger_summary || character.category}</small>
+                    <span className={`badge ${!inventoryStale && character.synced ? 'success' : ''}`}>
+                      {inventoryStale || characters.page?.backendId !== backendId ? '待刷新'
+                        : character.synced ? <><Check size={11} aria-hidden="true" />已同步</> : '仅本地'}</span></span>
+                </button>;
+              })}
+            </div>}
+            {!visibleCharacters.length && !characters.loading && !characters.error &&
+              <Empty>{characters.hasMore ? '已加载的角色里没有匹配项，可继续加载。' : '没有匹配的角色。'}</Empty>}
+            {characters.loading && <p className="muted status" role="status">正在加载角色…</p>}
+            {characters.hasMore && <button className="button load-more" disabled={characters.loading} onClick={characters.more}>
+              <ChevronDown size={16} aria-hidden="true" />加载更多</button>}
+          </>}
+        </section>
+      </div>
+      <section className="section parameters">
+        <SectionHeader title="参数与灵感" />
+        <fieldset><legend>画幅</legend>
+          <div className="aspect-grid">{aspectOptions.map((ratio) => {
+            const size = resolutions[ratio];
+            const supported = supportsAspect(ratio, resolutions);
+            return <button key={ratio} className="aspect" type="button" aria-pressed={ratio === aspect}
+              disabled={!supported} onClick={() => update({ aspect: ratio })}>
+              <strong>{ratio}</strong><small>{size ? `${size[0]} × ${size[1]}` : supported ? '未配置像素' : '不支持'}</small>
+            </button>;
+          })}</div>
+        </fieldset>
+        <Field label="出图数量"><select value={draft.count} onChange={(event) => update({ count: Number(event.target.value) })}>
+          {[1, 2, 3, 4, 5].map((count) => <option key={count} value={count}>{count} 张</option>)}
+        </select></Field>
+        <Field label="场景 / 动作灵感"><textarea rows={5} placeholder="写下你想画的场景、动作或构图…" value={draft.idea}
+          onChange={(event) => update({ idea: event.target.value })} /></Field>
+        <label className="check"><input type="checkbox" checked={draft.preGenAsk}
+          onChange={(event) => update({ preGenAsk: event.target.checked })} />生成前先追问 2–3 个细节</label>
+      </section>
+    </div>
+    <div className="action-bar">
+      <div className="action-info">
+        <p>{order?.summary ?? (inventoryStale ? '刷新后可继续下单。' : '请选择有效的引擎和工作流。')}</p>
+        {!global && canMessage && <label className="check small">
+          <input type="checkbox" checked={preferNew} onChange={(event) => setPreferNew(event.target.checked)} />{manual ? '在新对话中输出配方' : '在新对话中生图'}</label>}
+        {!canMessage && <small>复制后可粘贴到对话中下单。</small>}
+      </div>
+      <div className="button-row">
+        {host.canAttach && <button className="button" disabled={!canSubmit} onClick={() => void submit(true)}>
+          <Paperclip size={16} aria-hidden="true" />附带配置到输入框</button>}
+        <button className={canMessage ? 'button' : 'button primary'} disabled={!canSubmit} onClick={() => { if (order) void copy(order.json); }}>
+          <Copy size={15} aria-hidden="true" />复制下单 JSON</button>
+        {canMessage && <button className="button primary" disabled={!canSubmit} onClick={() => void submit(false)}>
+          <ArrowUpRight size={17} aria-hidden="true" />{global ? '在新对话中' : '一键'}{manual ? '输出提示词与配方' : '润色并生图'}</button>}
+      </div>
+    </div>
+  </>;
+}
+
+const includes = (value: string, search: string) => value.toLowerCase().includes(search.trim().toLowerCase());

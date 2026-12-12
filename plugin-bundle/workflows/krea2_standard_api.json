@@ -1,0 +1,11 @@
+{
+  "1": { "class_type": "UNETLoader", "inputs": { "unet_name": "Krea-2/krea2_turbo_int8_convrot.safetensors", "weight_dtype": "default" } },
+  "2": { "class_type": "CLIPLoader", "inputs": { "clip_name": "Krea-2/qwen3vl_4b_fp8_scaled.safetensors", "type": "krea2", "device": "default" } },
+  "3": { "class_type": "VAELoader", "inputs": { "vae_name": "Qwen/qwen_image_vae.safetensors" } },
+  "4": { "class_type": "CLIPTextEncode", "inputs": { "clip": ["2", 0], "text": "A quiet courtyard in warm morning light, fine watercolor washes" }, "_meta": { "title": "Positive prompt" } },
+  "5": { "class_type": "CLIPTextEncode", "inputs": { "clip": ["2", 0], "text": "" }, "_meta": { "title": "Negative prompt" } },
+  "6": { "class_type": "EmptySD3LatentImage", "inputs": { "width": 1488, "height": 1488, "batch_size": 1 } },
+  "7": { "class_type": "KSampler", "inputs": { "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "seed": 1, "steps": 8, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "denoise": 1 } },
+  "8": { "class_type": "VAEDecodeTiled", "inputs": { "samples": ["7", 0], "vae": ["3", 0], "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8 } },
+  "9": { "class_type": "SaveImage", "inputs": { "images": ["8", 0], "filename_prefix": "Studio-Krea2" } }
+}

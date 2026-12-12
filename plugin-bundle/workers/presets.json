@@ -1,0 +1,353 @@
+{
+  "core_models": {
+    "unet": "Krea-2/krea2_turbo_int8_convrot.safetensors",
+    "clip": "Krea-2/qwen3vl_4b_fp8_scaled.safetensors",
+    "clip_type": "krea2",
+    "vae": "Qwen/qwen_image_vae.safetensors",
+    "hf_repo": "Comfy-Org/Krea-2",
+    "hf_files": [
+      {
+        "hf_path": "diffusion_models/krea2_turbo_int8_convrot.safetensors",
+        "local_rel": "diffusion_models/Krea-2/krea2_turbo_int8_convrot.safetensors",
+        "expected_bytes": 13492686496
+      },
+      {
+        "hf_path": "text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+        "local_rel": "text_encoders/Krea-2/qwen3vl_4b_fp8_scaled.safetensors",
+        "expected_bytes": 5242467968
+      },
+      {
+        "hf_path": "vae/qwen_image_vae.safetensors",
+        "local_rel": "vae/Qwen/qwen_image_vae.safetensors",
+        "expected_bytes": 253806246
+      }
+    ]
+  },
+  "presets": {
+    "baieguang": {
+      "name": "Krea2-白垩光标准档",
+      "default_aspect": "4:3",
+      "trigger_prefix": "baka, wlop style",
+      "loras": [
+        {
+          "name": "Krea/wlop_c1-st4000.safetensors",
+          "strength_model": 0.4,
+          "strength_clip": 0.4
+        },
+        {
+          "name": "Krea/light_c1-st2000.safetensors",
+          "strength_model": 0.4,
+          "strength_clip": 0.4
+        },
+        {
+          "name": "Krea/Krea2Rella_c1-st8000.safetensors",
+          "strength_model": 0.4,
+          "strength_clip": 0.4
+        },
+        {
+          "name": "Krea/KREA_MIDJ_1.safetensors",
+          "strength_model": 0.5,
+          "strength_clip": 0.5
+        },
+        {
+          "name": "Krea/z3zz4-k2-4_c1-st5000.safetensors",
+          "strength_model": 0.55,
+          "strength_clip": 0.55
+        },
+        {
+          "name": "Krea/si_(wooupp)_000001000.safetensors",
+          "strength_model": 0.6,
+          "strength_clip": 0.6
+        }
+      ],
+      "stage1": {
+        "steps": 10,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      },
+      "upscale": {
+        "upscale_method": "bicubic",
+        "scale_by": 1.75
+      },
+      "stage2": {
+        "add_noise": "enable",
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 8,
+        "end_at_step": 10000,
+        "return_with_leftover_noise": "disable"
+      },
+      "vae_decode_tiled": {
+        "enabled": true,
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    "graphic": {
+      "name": "Krea2-平面设计档",
+      "default_aspect": "9:16",
+      "trigger_prefix": "baka",
+      "loras": [
+        {
+          "name": "Krea/light_c1-st2000.safetensors",
+          "strength_model": 0.2,
+          "strength_clip": 0.2
+        },
+        {
+          "name": "Krea/Krea2Rella_c1-st8000.safetensors",
+          "strength_model": 0.35,
+          "strength_clip": 0.35
+        },
+        {
+          "name": "Krea/KREA_MIDJ_1.safetensors",
+          "strength_model": 0.5,
+          "strength_clip": 0.5
+        },
+        {
+          "name": "Krea/z3zz4-k2-4_c1-st5000.safetensors",
+          "strength_model": 0.55,
+          "strength_clip": 0.55
+        },
+        {
+          "name": "Krea/si_(wooupp)_000001000.safetensors",
+          "strength_model": 0.5,
+          "strength_clip": 0.5
+        }
+      ],
+      "stage1": {
+        "steps": 10,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      },
+      "upscale": {
+        "upscale_method": "bicubic",
+        "scale_by": 1.75
+      },
+      "stage2": {
+        "add_noise": "enable",
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 8,
+        "end_at_step": 10000,
+        "return_with_leftover_noise": "disable"
+      },
+      "vae_decode_tiled": {
+        "enabled": true,
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    "raw": {
+      "name": "Krea2-原生纯净档",
+      "default_aspect": "4:3",
+      "trigger_prefix": "",
+      "loras": [],
+      "stage1": {
+        "steps": 10,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      },
+      "upscale": {
+        "upscale_method": "bicubic",
+        "scale_by": 1.75
+      },
+      "stage2": {
+        "add_noise": "enable",
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 8,
+        "end_at_step": 10000,
+        "return_with_leftover_noise": "disable"
+      },
+      "vae_decode_tiled": {
+        "enabled": true,
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    "auroral": {
+      "name": "Krea2-极光旧梦档",
+      "default_aspect": "4:5",
+      "trigger_prefix": "",
+      "loras": [
+        {
+          "name": "Krea/krea2_auroraNostalgia(极光旧梦)-AURORAL-1.1.safetensors",
+          "strength_model": 1.3,
+          "strength_clip": 0
+        }
+      ],
+      "stage1": {
+        "steps": 10,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      },
+      "upscale": {
+        "upscale_method": "bicubic",
+        "scale_by": 1.75
+      },
+      "stage2": {
+        "add_noise": "enable",
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 8,
+        "end_at_step": 10000,
+        "return_with_leftover_noise": "disable"
+      },
+      "vae_decode_tiled": {
+        "enabled": true,
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    "auroral_hybrid": {
+      "name": "Krea2-极光旧梦为主融合档",
+      "default_aspect": "16:9",
+      "trigger_prefix": "",
+      "loras": [
+        {
+          "name": "Krea/krea2_auroraNostalgia(极光旧梦)-AURORAL-1.1.safetensors",
+          "strength_model": 1.15,
+          "strength_clip": 0
+        },
+        {
+          "name": "Krea/Krea2Rella_c1-st8000.safetensors",
+          "strength_model": 0.4,
+          "strength_clip": 0.4
+        },
+        {
+          "name": "Krea/si_(wooupp)_000001000.safetensors",
+          "strength_model": 0.4,
+          "strength_clip": 0.4
+        }
+      ],
+      "stage1": {
+        "steps": 10,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      },
+      "upscale": {
+        "upscale_method": "bicubic",
+        "scale_by": 1.75
+      },
+      "stage2": {
+        "add_noise": "enable",
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 8,
+        "end_at_step": 10000,
+        "return_with_leftover_noise": "disable"
+      },
+      "vae_decode_tiled": {
+        "enabled": true,
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    "baieguang_auroral": {
+      "name": "Krea2-白垩光为主极光融合档",
+      "default_aspect": "16:9",
+      "trigger_prefix": "",
+      "loras": [
+        {
+          "name": "Krea/wlop_c1-st4000.safetensors",
+          "strength_model": 0.3,
+          "strength_clip": 0.3
+        },
+        {
+          "name": "Krea/Krea2Rella_c1-st8000.safetensors",
+          "strength_model": 0.3,
+          "strength_clip": 0.3
+        },
+        {
+          "name": "Krea/KREA_MIDJ_1.safetensors",
+          "strength_model": 0.35,
+          "strength_clip": 0.35
+        },
+        {
+          "name": "Krea/z3zz4-k2-4_c1-st5000.safetensors",
+          "strength_model": 0.4,
+          "strength_clip": 0.4
+        },
+        {
+          "name": "Krea/si_(wooupp)_000001000.safetensors",
+          "strength_model": 0.4,
+          "strength_clip": 0.4
+        },
+        {
+          "name": "Krea/krea2_auroraNostalgia(极光旧梦)-AURORAL-1.1.safetensors",
+          "strength_model": 0.65,
+          "strength_clip": 0
+        }
+      ],
+      "stage1": {
+        "steps": 10,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      },
+      "upscale": {
+        "upscale_method": "bicubic",
+        "scale_by": 1.75
+      },
+      "stage2": {
+        "add_noise": "enable",
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 8,
+        "end_at_step": 10000,
+        "return_with_leftover_noise": "disable"
+      },
+      "vae_decode_tiled": {
+        "enabled": true,
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    }
+  },
+  "aspect_resolutions": {
+    "16:9": [1984, 1120],
+    "3:2": [1792, 1200],
+    "4:3": [1712, 1280],
+    "1:1": [1488, 1488],
+    "4:5": [1328, 1664],
+    "3:4": [1280, 1712],
+    "2:3": [1200, 1792],
+    "9:16": [1120, 1984]
+  },
+  "drive_models_root": "/content/drive/MyDrive/Krea2-Studio/models"
+}
