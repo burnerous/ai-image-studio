@@ -50,17 +50,29 @@ node scripts/setup.mjs --skip-build
 
 ---
 
+## 为什么刚装完和演示截图不一样？（3 步配出同款 Colab 后端）
+
+开源版默认激活 **提示词与配方模式（`manual`）** 以便零显卡直接体验，同时**已内置同款 `Colab ComfyUI（Cloudflare 隧道）` 后端**（不含作者私人 Google Drive 链接与私有模型权重）。想配出和演示一致的远程出图体验，只需 3 步：
+
+1. **设置本机输出目录**：切换非 `manual` 后端时若看到 `⚠️ 输出目录不可用`，请到面板 **管理 -> 后端与路径**，将 `output_dir` 改为本机已存在的文件夹（或先手动新建默认的 `~/Pictures/AI-Image-Studio`）。
+2. **一键打开 Colab 并填入隧道地址**：
+   - 在顶部「执行后端」下拉框选择 **`Colab ComfyUI（Cloudflare 隧道）`**，点击面板顶部 **「打开启动页」** 直接在 Google Colab 中打开仓库内置的 `Krea2-Boot.ipynb`（建议点 Colab 菜单「文件 → 在云端硬盘中保存一份副本」持久化，之后也可把你自己的副本链接填进 `launch_url`）；
+   - 选择 **L4 / A100 GPU** 依次运行 4 个单元，复制最后打印的 `https://*.trycloudflare.com` 地址，填入 **管理 -> 后端与路径 -> Colab ComfyUI（Cloudflare 隧道）** 的 `base_url` 保存，再点 **在线探测** 变绿即可。
+3. **首次试跑选零 LoRA 工作流**：在 **管理 -> 内置预设包** 导入 **Krea-2 进阶预设包** 后，首次验证请先选 **`Krea 2 Turbo 标准 API（无 LoRA）`**（或 `raw` 档）。`白垩光` / `极光旧梦` 等进阶档依赖第三方风格 LoRA，需按 [docs/model-sources.md](docs/model-sources.md) 自行放入 Google Drive。
+
+---
+
 ## 三种常见使用路线
 
 1. **零显卡 / 快速体验（默认）**
    - 保持默认活动后端为 **提示词与配方模式（`manual`）**，挑选任意内置画风与构想并下单，Agent 会结合对应画风的 `prompt_guide` 输出高质量英文提示词与参数清单。
 2. **连接本地或自建 ComfyUI（`http_comfy`）**
    - 在面板 **管理 -> 后端** 中启用 `本地 / 远端 ComfyUI HTTP API` 并填入服务地址（如 `http://127.0.0.1:8188`）；
-   - 点击顶部 **检查 / 预热** 进行 5 秒只读健康探测；
+   - 点击顶部 **在线探测** 进行 5 秒只读健康探测；
    - 在 **管理 -> 工作流** 中可直接使用内置的 `generic_t2i_api` 示例，或导入任意从 ComfyUI 导出的 `workflow_api.json`（插件自动推断提示词、宽高、Seed、LoRA 链与保存节点）。
 3. **使用 Google Colab 远程 GPU（无需 `colab-monitor`）**
-   - 将仓库内置的 `plugin-bundle/notebooks/Krea2-Boot.ipynb` 上传至 Google Drive 并在 Colab（推荐 L4 / A100）中运行；
-   - 复制控制台打印的 `https://*.trycloudflare.com` 临时地址填入面板中的 **Google Colab GPU（隧道直连 HTTP）** 后端即可直连出图；
+   - 在面板顶部选择预置的 **`Colab ComfyUI（Cloudflare 隧道）`**，点 **「打开启动页」** 直接在 Colab（推荐 L4 / A100）中打开 `Krea2-Boot.ipynb` 并运行；
+   - 复制控制台打印的 `https://*.trycloudflare.com` 临时地址填入该后端的 `base_url` 即可直连出图；
    - 详细步骤见 [Google Colab 接入指南](docs/colab-guide.md)。
 
 ---

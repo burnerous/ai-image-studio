@@ -15,6 +15,9 @@ export async function probeHttpBackend(backend: Backend, fetchImpl: typeof fetch
   }
   const baseUrl = parseHttpUrl(backend.base_url);
   if (!baseUrl) throw new StudioError('invalid_base_url', '请为此后端配置有效的 HTTP 或 HTTPS 服务地址。');
+  if (baseUrl.hostname.toLowerCase().endsWith('.invalid')) {
+    return { status: 'error', summary: '尚未填写实际隧道地址，请在「管理 → 后端」更新 base_url', latency_ms: 0 };
+  }
   const target = backend.type === 'http_comfy' ? new URL('/system_stats', baseUrl) : baseUrl;
   const started = performance.now();
   const signal = AbortSignal.timeout(5000);

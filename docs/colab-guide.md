@@ -8,7 +8,9 @@ AI Image Studio 的远程 Colab 方案**不依赖任何第三方 Colab 自动化
 
 1. **Google Colab 账号**：推荐使用 **L4（24 GB 显存）** 或 **A100（40/80 GB 显存）** 运行 Krea-2 推理；T4 仅适合轻量底模或较低分辨率测试。
 2. **Google Drive 存储空间**：存放 Krea-2 官方核心权重约需 **20 GB** 空间，另预留空间给可选风格/角色 LoRA。
-3. **导入笔记本**：将仓库内的 `plugin-bundle/notebooks/Krea2-Boot.ipynb` 上传到你的 Google Drive（例如 `MyDrive/Krea2-Studio/Krea2-Boot.ipynb`），并在 Google Colab 中打开。
+3. **打开笔记本**：
+   - **最快方式**：在 AI Image Studio 面板顶部将执行后端切换为预置的 **`Colab ComfyUI（Cloudflare 隧道）`**，直接点击 **「打开启动页」** 即可通过 GitHub 一键在 Google Colab 中打开 `Krea2-Boot.ipynb`（建议点 Colab 菜单「文件 → 在云端硬盘中保存一份副本」以便长期复用）。
+   - **手动方式**：也可将仓库内的 `plugin-bundle/notebooks/Krea2-Boot.ipynb` 上传到你的 Google Drive（例如 `MyDrive/Krea2-Studio/Krea2-Boot.ipynb`），再在 Google Colab 中打开。
 
 ---
 
@@ -30,12 +32,12 @@ AI Image Studio 的远程 Colab 方案**不依赖任何第三方 Colab 自动化
 
 ## 3. 填入 AI Image Studio 面板
 
-1. 在 Antigravity 中打开 **AI Image Studio** 面板，切换到 **管理（Manage） -> 后端（Backends）**。
-2. 编辑预置的 **Google Colab GPU（隧道直连 HTTP）** 后端（类型为 `http_comfy`）：
-   - 将 **服务地址（`base_url`）** 更新为 Colab 控制台打印的 `https://*.trycloudflare.com` 地址。
-   - 可选：将你 Google Drive 中 `Krea2-Boot.ipynb` 的浏览器地址填入 **启动页链接（`launch_url`）**，以后可直接点面板顶部「打开启动页」一键跳回 Colab。
-   - 勾选 **启用（Enabled）** 并保存，然后在面板顶部切换当前活动后端为该后端。
-3. 点击面板顶部的 **检查 / 预热**：本机 MCP Server 会发起一次 5 秒只读健康探测（`GET /system_stats`），确认 ComfyUI 已在线就绪。
+1. 在 Antigravity 中打开 **AI Image Studio** 面板，切换到 **管理（Manage） -> 后端与路径**。
+2. 编辑预置的 **Colab ComfyUI（Cloudflare 隧道）** 后端（类型为 `http_comfy`，默认已启用）：
+   - 将 **服务地址（`base_url`）** 从占位地址更新为 Colab 控制台打印的 `https://*.trycloudflare.com` 地址。
+   - 可选：若你在 Google Drive 保存了自己的笔记本副本，可将副本的 Colab 浏览器地址覆盖填入 **启动页链接（`launch_url`）**，以后可直接点面板顶部「打开启动页」一键跳回你自己的笔记本（默认已指向本仓库公开版 `Krea2-Boot.ipynb`）。
+   - 保存后在面板顶部切换当前活动后端为 **Colab ComfyUI（Cloudflare 隧道）**；若提示 `输出目录不可用`，顺手将 `output_dir` 改为本机已存在的目录。
+3. 点击面板顶部的 **在线探测**：本机 MCP Server 会发起一次 5 秒只读健康探测（`GET /system_stats`），确认 ComfyUI 已在线就绪。
 4. 在 **管理（Manage） -> 内置预设包** 中点击 **导入预设包** 加载 **Krea-2 进阶预设包**（不会自动下载模型，仅写入 Krea-2 引擎、工作流与画风定义）。
 5. 回到 **创作下单台（Create）**：
    - 将 **工作流** 切换为 **`Krea 2 Turbo 标准 API（无 LoRA）`**（或 `krea2_raw` 零 LoRA 模板）；注意不要停留在默认的通用示例工作流 `starter_t2i`（该示例引用了 SD 1.5 checkpoint，Colab 笔记本只拉取 Krea-2 权重）。

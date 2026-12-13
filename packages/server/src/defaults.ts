@@ -52,9 +52,10 @@ export function createDefaultRegistry(): Registry {
         notes: '无需本地 GPU 或云端服务，直接输出润色后的英文提示词、画幅与参数清单。' },
       { id: 'http_comfy_local', name: '本地 / 远端 ComfyUI HTTP API', type: 'http_comfy', enabled: false,
         base_url: 'http://127.0.0.1:8188', notes: '可填写本机独立 ComfyUI 服务地址，或 Colab 笔记本打印的临时 cloudflared HTTPS 隧道地址。' },
-      { id: 'colab_tunnel', name: 'Google Colab GPU（隧道直连 HTTP）', type: 'http_comfy', enabled: false,
-        base_url: 'http://127.0.0.1:8188', launch_url: '',
-        notes: '打开 Krea2-Boot.ipynb 启动 ComfyUI 与 cloudflared 临时隧道后，将打印的 https://*.trycloudflare.com 地址填入 base_url。' },
+      { id: 'colab_tunnel', name: 'Colab ComfyUI（Cloudflare 隧道）', type: 'http_comfy', enabled: true,
+        base_url: 'https://replace-with-your-colab-tunnel.invalid',
+        launch_url: 'https://colab.research.google.com/github/burnerous/ai-image-studio/blob/main/plugin-bundle/notebooks/Krea2-Boot.ipynb',
+        notes: '点击顶部「打开启动页」在 Google Colab 中运行 Krea2-Boot.ipynb，将打印的 https://*.trycloudflare.com 地址填入 base_url 即可直连出图。' },
     ],
     engines: [{
       id: engineId, name: '通用 ComfyUI / 标准文生图', family: 'generic', core_models: {},

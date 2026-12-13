@@ -6,6 +6,7 @@ import sharp from 'sharp';
 import { expect, it } from 'vitest';
 import { inspectComfyApi, parseComfyApi } from '../src/comfy.js';
 import { createDefaultInventory, createDefaultRegistry } from '../src/defaults.js';
+import { probeHttpBackend } from '../src/probe.js';
 import { directoryAvailable, scanCharacters } from '../src/scanners.js';
 import { settingsSchema } from '../src/schema.js';
 import { ThumbnailService } from '../src/thumbnails.js';
@@ -29,6 +30,22 @@ it('starts with only the portable, zero-LoRA starter catalog', () => {
   ].map((name) => `builtin://covers/${name}.webp`));
   expect(registry.styles.every((style) => !style.enable_trigger && !style.override_loras?.length)).toBe(true);
   expect(createDefaultInventory()).toEqual({});
+  const colab = registry.backends.find(({ id }) => id === 'colab_tunnel');
+  expect(colab).toMatchObject({
+    id: 'colab_tunnel',
+    type: 'http_comfy',
+    enabled: true,
+    launch_url: 'https://colab.research.google.com/github/burnerous/ai-image-studio/blob/main/plugin-bundle/notebooks/Krea2-Boot.ipynb',
+  });
+  expect(colab?.type === 'http_comfy' && colab.base_url.endsWith('.invalid')).toBe(true);
+});
+
+it('short-circuits HTTP probe for unconfigured .invalid placeholder endpoints', async () => {
+  const colab = createDefaultRegistry().backends.find(({ id }) => id === 'colab_tunnel')!;
+  let called = false;
+  const result = await probeHttpBackend(colab, (async () => { called = true; throw new Error('unexpected fetch'); }) as typeof fetch);
+  expect(called).toBe(false);
+  expect(result).toMatchObject({ status: 'error', latency_ms: 0 });
 });
 
 it('does not fall back to the working directory when scans are disabled', async () => {

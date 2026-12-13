@@ -22,7 +22,12 @@ export function BackendControls({ backend, snapshot, global, backendChanging, re
   const [pending, setPending] = useState<'check' | 'stop' | 'open'>();
   const [confirmStop, setConfirmStop] = useState(false);
   const status = snapshot?.status ?? 'unknown';
-  const summary = [snapshot?.summary ?? '尚无状态快照', snapshot?.runtime].filter(Boolean).join(' · ');
+  const placeholderUrl = backend.type === 'http_comfy'
+    && Boolean(parseHttpUrl(backend.base_url)?.hostname.toLowerCase().endsWith('.invalid'));
+  const fallbackSummary = placeholderUrl
+    ? '请先点「打开启动页」运行 Colab，再在「管理 → 后端」填入 trycloudflare.com 地址'
+    : '尚无状态快照';
+  const summary = [snapshot?.summary ?? fallbackSummary, snapshot?.runtime].filter(Boolean).join(' · ');
   const updatedAt = snapshot?.updated_at;
   const timestamp = updatedAt ? new Date(updatedAt) : undefined;
   const http = backend.type === 'http_comfy' || backend.type === 'cloud_api';
