@@ -49,4 +49,4 @@ AI Image Studio 的远程 Colab 方案**不依赖任何第三方 Colab 自动化
 
 - **请勿公开分享临时隧道 URL**：`trycloudflare.com` 临时链接默认无额外登录密码，谁拿到链接谁就能向你的 ComfyUI 提交任务。该链接仅在当前 Colab 会话期间有效，停止运行时即失效。
 - **出图结束记得关机**：在 Colab 页面点击「代码执行程序 -> 断开连接并删除运行时」，避免 L4/A100 持续消耗计算单元（CU）。
-- **上传自定义 LoRA**：直接把 `.safetensors` 放进 Google Drive 的 `Krea2-Studio/models/loras/` 对应子目录，ComfyUI 会热识别新 LoRA，无需重启服务。
+- **导入自定义 LoRA**：将 `.safetensors` 放进 Google Drive 的 `Krea2-Studio/models/loras/` 对应子目录后，ComfyUI 会热识别新文件，无需重启服务；接着在面板 **管理（Manage） -> 画风卡片** 中勾选 **「覆盖工作流 LoRA」** 并填入相对 `models/loras/` 的路径（如 `Krea/my_style.safetensors`）即可生效。自定义风格与角色 LoRA 的完整接入步骤（含 Colab 角色卡片扫描说明）见 [模型与 LoRA 来源清单](model-sources.md) 第 4 节。

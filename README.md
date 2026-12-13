@@ -58,7 +58,7 @@ node scripts/setup.mjs --skip-build
 2. **一键打开 Colab 并填入隧道地址**：
    - 在顶部「执行后端」下拉框选择 **`Colab ComfyUI（Cloudflare 隧道）`**，点击面板顶部 **「打开启动页」** 直接在 Google Colab 中打开仓库内置的 `Krea2-Boot.ipynb`（建议点 Colab 菜单「文件 → 在云端硬盘中保存一份副本」持久化，之后也可把你自己的副本链接填进 `launch_url`）；
    - 选择 **L4 / A100 GPU** 依次运行 4 个单元，复制最后打印的 `https://*.trycloudflare.com` 地址，填入 **管理 -> 后端与路径 -> Colab ComfyUI（Cloudflare 隧道）** 的 `base_url` 保存，再点 **在线探测** 变绿即可。
-3. **首次试跑选零 LoRA 工作流**：在 **管理 -> 内置预设包** 导入 **Krea-2 进阶预设包** 后，首次验证请先选 **`Krea 2 Turbo 标准 API（无 LoRA）`**（或 `raw` 档）。`白垩光` / `极光旧梦` 等进阶档依赖第三方风格 LoRA，需按 [docs/model-sources.md](docs/model-sources.md) 自行放入 Google Drive。
+3. **首次试跑选零 LoRA 工作流**：在 **管理 -> 内置预设包** 导入 **Krea-2 进阶预设包** 后，首次验证请先选 **`Krea 2 Turbo 标准 API（无 LoRA）`**（或 `raw` 档）。`白垩光` / `极光旧梦` 等进阶档依赖第三方风格 LoRA；如果不想单独寻找这些第三方文件，可直接长期使用 `raw` 档，或按 [docs/model-sources.md](docs/model-sources.md) 第 4 节接入你自己的风格/角色 LoRA。
 
 ---
 
@@ -86,7 +86,7 @@ node scripts/setup.mjs --skip-build
 | `plugin-bundle/notebooks/Krea2-Boot.ipynb` | 脱敏 Colab 启动笔记本（挂 Drive + 拉 Krea-2 官方权重 + ComfyUI + `cloudflared` 隧道） |
 | `plugin-bundle/workers/` | `presets.json`、`colab_krea2_worker.py` 与可选词库工具 `k2_prompt_cli.py` |
 | [docs/colab-guide.md](docs/colab-guide.md) | Google Colab 无外部插件直连指南与安全/费用提示 |
-| [docs/model-sources.md](docs/model-sources.md) | 官方核心模型自动拉取说明、第三方 LoRA 来源清单与本地角色目录约定 |
+| [docs/model-sources.md](docs/model-sources.md) | 官方核心模型自动拉取说明、第三方 LoRA 来源清单与自定义风格/角色 LoRA 接入步骤 |
 | [docs/prompt-guide.md](docs/prompt-guide.md) | 六段式提示词结构、跨媒介写法、双角色防串色与 L4 4K 显存调参笔记 |
 
 ---
