@@ -14,10 +14,11 @@ const shortTimestamp = new Intl.DateTimeFormat('zh-CN', {
 });
 
 export function BackendControls({ backend, snapshot, global, backendChanging, refreshing, retryBootstrap,
-  probeBackend, openLaunchPage, onBackendAction }: {
+  probeBackend, openLaunchPage, onBackendAction, onOpenGuide }: {
   backend: Backend; snapshot: BackendStatusEntry | null; global: boolean; backendChanging: boolean; refreshing: boolean;
   retryBootstrap: () => Promise<void>; probeBackend: (backendId: string) => Promise<void>;
   openLaunchPage: (url: string) => Promise<void>; onBackendAction: (backendId: string, action: BackendAction) => Promise<void>;
+  onOpenGuide?: () => void;
 }) {
   const [pending, setPending] = useState<'check' | 'stop' | 'open'>();
   const [confirmStop, setConfirmStop] = useState(false);
@@ -48,8 +49,11 @@ export function BackendControls({ backend, snapshot, global, backendChanging, re
   if (backend.type === 'manual') return <section className="backend-bar" aria-label="提示词与配方模式">
     <div className="backend-snapshot">
       <span className="backend-pill" data-status="ready">无需算力</span>
-      <span className="backend-summary" title={backend.notes}>输出英文提示词与配方，不提交生图任务。</span>
+      <span className="backend-summary" title={backend.notes}>仅输出英文提示词与参数配方，不调用显卡出图。</span>
     </div>
+    {onOpenGuide && <div className="backend-buttons">
+      <button type="button" className="button" onClick={onOpenGuide}>想直接出图？看路线</button>
+    </div>}
   </section>;
 
   return <section className="backend-bar" aria-label="后端状态与控制">

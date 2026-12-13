@@ -23,6 +23,8 @@ it('starts with only the portable, zero-LoRA starter catalog', () => {
   });
   expect(settingsSchema.safeParse({ ...registry.settings, output_dir: '' }).success).toBe(false);
   expect(settingsSchema.parse(registry.settings)).toEqual(registry.settings);
+  const { onboarding_dismissed: _, ...legacySettings } = registry.settings;
+  expect(settingsSchema.parse(legacySettings)).toMatchObject({ onboarding_dismissed: false });
   expect(registry.engines.map(({ id }) => id)).toEqual(['universal_comfy']);
   expect(registry.workflows.map(({ id, mode }) => [id, mode])).toEqual([['starter_t2i', 'comfy_api']]);
   expect(registry.styles.map(({ cover_image }) => cover_image)).toEqual([

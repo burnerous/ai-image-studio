@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUpRight, Copy, RefreshCw, RotateCcw, Save, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ManageSection } from '../components/Onboarding';
 import { Dialog, Empty, ErrorNotice, Field, Thumb } from '../components/ui';
 import { errorText } from '../lib/client';
 import type { StudioClient } from '../lib/client';
@@ -8,10 +9,11 @@ import { labelField, recipeLoras, textField } from '../lib/recipes';
 import type { ThumbnailQueue } from '../lib/thumbnails';
 import { useDebounced, usePages } from '../lib/usePages';
 
-export function GalleryTab({ registry, call, queue, copy, reuse, saveStyle, openOriginal }: {
+export function GalleryTab({ registry, call, queue, copy, reuse, saveStyle, openOriginal, openManage }: {
   registry: StudioRegistry; call: StudioClient; queue: ThumbnailQueue; copy: (text: string) => Promise<void>;
   reuse: (detail: GalleryDetail, signal: AbortSignal) => Promise<void>;
   saveStyle: (detail: GalleryDetail) => void; openOriginal: (path: string) => Promise<void>;
+  openManage?: (section: ManageSection) => void;
 }) {
   const [query, setQuery] = useState('');
   const [character, setCharacter] = useState('');
@@ -21,6 +23,9 @@ export function GalleryTab({ registry, call, queue, copy, reuse, saveStyle, open
   const characterFilter = useDebounced(character.trim());
   const presetFilter = useDebounced(preset.trim());
   const outputDir = registry.settings.output_dir;
+  const activeBackend = registry.backends.find(({ id }) => id === registry.settings.active_backend_id);
+  const manual = activeBackend?.type === 'manual';
+  const hasFilters = Boolean(search || characterFilter || presetFilter);
   const fetch = useCallback((page: number, signal: AbortSignal) => call('studio_list_gallery', {
     page, pageSize: 24, query: search || undefined, character: characterFilter || undefined, preset: presetFilter || undefined,
   }, { signal }), [call, search, characterFilter, presetFilter, outputDir]);
@@ -58,11 +63,24 @@ export function GalleryTab({ registry, call, queue, copy, reuse, saveStyle, open
       </button>)}
     </div>}
     {gallery.loading && <p className="status muted" role="status">正在加载作品…</p>}
-    {!gallery.loading && !gallery.error && !gallery.items.length && <Empty>没有匹配的作品。</Empty>}
+    {!gallery.loading && !gallery.error && !gallery.items.length && <GalleryEmptyState
+      hasFilters={hasFilters} manual={manual} outputDir={outputDir} openManage={openManage} />}
     {gallery.hasMore && <button className="button load-more" disabled={gallery.loading} onClick={gallery.more}><ArrowDown size={15} />加载更多</button>}
     {selected && <GalleryDrawer key={selected.path} image={selected} call={call} queue={queue} close={() => setSelected(undefined)}
       copy={copy} reuse={reuse} saveStyle={saveStyle} openOriginal={openOriginal} />}
   </section>;
+}
+
+export function GalleryEmptyState({ hasFilters, manual, outputDir, openManage }: {
+  hasFilters: boolean; manual: boolean; outputDir: string; openManage?: (section: ManageSection) => void;
+}) {
+  return <Empty>
+    {hasFilters ? '没有匹配当前筛选条件的作品。'
+      : manual ? <>当前处于「提示词与配方模式」，不会在本机生成图片。连接本地 ComfyUI 或 Google Colab 生图后，成品与配方会自动出现在这里。
+        {openManage && <> <button type="button" className="button text-button" onClick={() => openManage('backends')}>去配置出图后端</button></>}
+      </>
+        : `输出目录（${outputDir}）暂时还没有作品。完成一次生图后点击右上角「刷新」即可查看并一键复用配方。`}
+  </Empty>;
 }
 
 function GalleryDrawer({ image, call, queue, close, copy, reuse, saveStyle, openOriginal }: {

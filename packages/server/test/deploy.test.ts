@@ -135,7 +135,7 @@ it('deploys via setup and runs the relocated MCP bundle with its own app, covers
       'studio_delete_engine', 'studio_save_backend', 'studio_delete_backend', 'studio_inspect_comfy_api',
       'studio_import_comfy_api', 'studio_list_gallery', 'studio_get_gallery_meta', 'studio_update_settings',
       'update_backend_status', 'studio_probe_backend',
-      'studio_list_preset_packs', 'studio_install_preset_pack',
+      'studio_list_preset_packs', 'studio_install_preset_pack', 'studio_ensure_output_dir',
     ].sort());
     expect(tools.find(({ name }) => name === 'open_studio')).toMatchObject({
       _meta: {

@@ -1,7 +1,8 @@
-import { FileJson, Pencil, Plus, Trash2 } from 'lucide-react';
+import { FileJson, FolderPlus, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ComfyImport } from '../components/ComfyImport';
+import type { ManageSection } from '../components/Onboarding';
 import { backendLabels, BackendFields, EngineEditor, StyleFields, TemplateFields } from '../components/RegistryEditors';
 import { EditorForm } from '../components/registryFields';
 import { Dialog, Empty, ErrorNotice, Field, SectionHeader, Tabs, Thumb } from '../components/ui';
@@ -23,23 +24,38 @@ const sections = [
   { id: 'backends', label: '后端与路径' },
 ] as const;
 
-type Section = typeof sections[number]['id'];
+type Section = ManageSection;
 type Edit =
   | { type: 'style'; value: Style; locked: boolean }
   | { type: 'workflow'; value: TemplateWorkflow; locked: boolean }
   | { type: 'engine'; value: Engine; locked: boolean }
   | { type: 'backend'; value: Backend; locked: boolean };
 
+const sectionHints: Record<Section, string> = {
+  styles: '画风卡片决定创作页的封面、提示词风格指引以及绑定的默认工作流；可在编辑时覆盖挂入你自己的 LoRA。',
+  packs: '内置预设包只写入引擎、工作流与画风配置，不包含模型权重文件；Colab 跑 Krea-2 建议先在这里导入 Krea-2 进阶预设包。',
+  workflows: '工作流定义具体的出图流程，支持内置模板或直接导入从 ComfyUI 导出的 workflow_api.json。',
+  engines: '底模引擎定义大模型核心文件路径与支持的画幅像素表，通常无需新手手动修改。',
+  backends: '执行后端决定「去哪算图」：零显卡默认提示词模式；连接本地 ComfyUI 或 Colab 后即可直连生图并保存至本机输出目录。',
+};
+
 type DeleteTarget = { type: Edit['type']; id: string; name: string };
 export type Persist = (action: () => Promise<unknown>, message: string) => Promise<void>;
 
-export function ManageTab({ registry, health, call, queue, persist, saveSettings, styleSeed, notify, openExternal }: {
+export function ManageTab({
+  registry, health, call, queue, persist, saveSettings, styleSeed, notify, openExternal,
+  section: controlledSection, onSectionChange, ensureOutputDir,
+}: {
   registry: StudioRegistry; health?: StudioHealth; call: StudioClient; queue: ThumbnailQueue; persist: Persist;
   saveSettings: (settings: Partial<Settings>) => Promise<boolean>; styleSeed: Style | null;
   notify: (text: string, isError?: boolean) => void;
   openExternal: (url: string) => Promise<void>;
+  section?: Section;
+  onSectionChange?: (section: Section) => void;
+  ensureOutputDir?: () => Promise<boolean>;
 }) {
-  const [section, setSection] = useState<Section>('styles');
+  const [internalSection, setInternalSection] = useState<Section>('styles');
+  const section = controlledSection ?? internalSection;
   const [editor, setEditor] = useState<Edit | null>(() => styleSeed ? { type: 'style', value: styleSeed, locked: false } : null);
   const [importer, setImporter] = useState<{ existing?: ComfyWorkflow }>();
   const [deletion, setDeletion] = useState<DeleteTarget>();
@@ -56,7 +72,8 @@ export function ManageTab({ registry, health, call, queue, persist, saveSettings
   }
 
   function changeSection(value: Section) {
-    setSection(value);
+    if (onSectionChange) onSectionChange(value);
+    else setInternalSection(value);
     setError('');
   }
 
@@ -129,6 +146,7 @@ export function ManageTab({ registry, health, call, queue, persist, saveSettings
   return <>
     <Tabs className="sub-tabs" label="配置分类" prefix="manage" items={sections} value={section} onChange={changeSection} />
     <div className="manage-body" role="tabpanel" id={`manage-panel-${section}`} aria-labelledby={`manage-tab-${section}`}>
+      <p className="muted manage-intro">{sectionHints[section]}</p>
       {error && !editor && !deletion && <ErrorNotice>{error}</ErrorNotice>}
       {section === 'styles' && <section className="section">
         <SectionHeader title="画风卡片"><button className="button primary" onClick={() => openEditor({ type: 'style', locked: false, value: {
@@ -186,7 +204,7 @@ export function ManageTab({ registry, health, call, queue, persist, saveSettings
           })}</div>
           <p className="muted">切换到其他已启用的后端后，可以停用或删除当前后端。</p>
         </section>
-        <SettingsPanel registry={registry} health={health} save={saveSettings} notify={notify} />
+        <SettingsPanel registry={registry} health={health} save={saveSettings} notify={notify} ensureOutputDir={ensureOutputDir} />
       </div>}
     </div>
     {editor && <Dialog drawer title={`${editor.locked ? '编辑' : '新建'}${{
@@ -303,21 +321,34 @@ const pathFields = [
   ['k2_plugin_dir', 'K2 插件目录', 'k2_plugin_dir_available'],
 ] as const;
 
-function SettingsPanel({ registry, health, save, notify }: {
+function SettingsPanel({ registry, health, save, notify, ensureOutputDir }: {
   registry: StudioRegistry; health?: StudioHealth; save: (settings: Partial<Settings>) => Promise<boolean>;
   notify: (text: string, error?: boolean) => void;
+  ensureOutputDir?: () => Promise<boolean>;
 }) {
   const [saving, setSaving] = useState(false);
+  const [creatingDir, setCreatingDir] = useState(false);
   async function apply(settings: Partial<Settings>) {
     setSaving(true);
     try { await save(settings); }
     finally { setSaving(false); }
   }
+  async function createOutputDir() {
+    if (!ensureOutputDir || creatingDir) return;
+    setCreatingDir(true);
+    try { await ensureOutputDir(); }
+    finally { setCreatingDir(false); }
+  }
 
   return <section className="section fields">
     <SectionHeader title="路径与默认值" />
     {pathFields.map(([key, label, available]) => <PathSetting key={key} label={label} value={registry.settings[key]}
-      optional={key !== 'output_dir'} unavailable={health?.[available] === false} save={async (value) => {
+      optional={key !== 'output_dir'} unavailable={health?.[available] === false}
+      action={key === 'output_dir' && health?.output_dir_available === false && ensureOutputDir
+        ? <button type="button" className="button" disabled={creatingDir} onClick={() => void createOutputDir()}>
+          <FolderPlus size={14} aria-hidden="true" />{creatingDir ? '正在创建…' : '一键创建该目录'}</button>
+        : undefined}
+      save={async (value) => {
         if (!value && key === 'output_dir') { notify('作品输出目录不能为空。', true); return false; }
         return save({ [key]: value });
       }} />)}
@@ -330,8 +361,8 @@ function SettingsPanel({ registry, health, save, notify }: {
   </section>;
 }
 
-function PathSetting({ value, label, optional, unavailable, save }: {
-  value: string; label: string; optional: boolean; unavailable: boolean; save: (value: string) => Promise<boolean>;
+function PathSetting({ value, label, optional, unavailable, action, save }: {
+  value: string; label: string; optional: boolean; unavailable: boolean; action?: ReactNode; save: (value: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -347,6 +378,7 @@ function PathSetting({ value, label, optional, unavailable, save }: {
       placeholder={optional ? '可选，留空跳过扫描' : undefined}
       onChange={(event) => setDraft(event.target.value)} onBlur={() => void commit()}
       onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
+    {action && <div className="path-action">{action}</div>}
     {label === pathFields[0][1] && <small id="path-save-help">按 Enter 或离开输入框保存路径。</small>}
   </Field>;
 }

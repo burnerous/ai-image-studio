@@ -16,11 +16,13 @@ const settingsFields = z.object({
   k2_plugin_dir: optionalPathSchema,
   active_backend_id: idSchema,
   default_pre_gen_ask: z.boolean(),
+  onboarding_dismissed: z.boolean(),
 });
 export const settingsPatchSchema = settingsFields.partial();
 export const settingsSchema = settingsFields.extend({
   local_loras_dir: optionalPathSchema.default(''),
   k2_plugin_dir: optionalPathSchema.default(''),
+  onboarding_dismissed: z.boolean().default(false),
 });
 
 const httpUrl = z.string().max(1024).refine((value) => Boolean(parseHttpUrl(value)), 'Expected an HTTP or HTTPS URL without credentials');

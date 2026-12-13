@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/server';
@@ -219,21 +219,41 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     });
   }
 
-  tool('open_studio', 'Opened AI Image Studio.', z.object({ backendId: idSchema.optional() }), async ({ backendId }) => {
-    const { registry } = await store.initialize();
-    const { settings } = registry;
+  async function checkHealth(settings: Registry['settings']) {
     const [output_dir_available, local_loras_dir_available, k2_plugin_dir_available] = await Promise.all([
       directoryAvailable(settings.output_dir), directoryAvailable(settings.local_loras_dir), directoryAvailable(settings.k2_plugin_dir),
     ]);
+    return { output_dir_available, local_loras_dir_available, k2_plugin_dir_available };
+  }
+
+  tool('open_studio', 'Opened AI Image Studio.', z.object({ backendId: idSchema.optional() }), async ({ backendId }) => {
+    const { registry } = await store.initialize();
     return {
       schema_version: registry.schema_version, active_backend: getBackend(registry, backendId), counts: summary(registry),
-      health: { output_dir_available, local_loras_dir_available, k2_plugin_dir_available },
+      health: await checkHealth(registry.settings),
     };
   }, {
     ui: { resourceUri: APP_RESOURCE_URI },
     'com.google.antigravity/ui': { entrypoints: [
       { type: 'aux_pane', title: 'AI Image Studio' }, { type: 'global', title: 'AI Image Studio' },
     ] },
+  });
+
+  tool('studio_ensure_output_dir', 'Created the configured Studio output directory.', z.object({}), async () => {
+    const { registry } = await store.initialize();
+    const outputDir = registry.settings.output_dir;
+    let existed = false;
+    try {
+      const info = await stat(outputDir);
+      if (!info.isDirectory()) {
+        throw new StudioError('output_dir_not_directory', '输出路径已存在且不是文件夹，请在「后端与路径」修改为其他目录。');
+      }
+      existed = true;
+    } catch (error) {
+      if (!hasFileError(error, 'ENOENT')) throw error;
+      await mkdir(outputDir, { recursive: true });
+    }
+    return { output_dir: outputDir, created: !existed, health: await checkHealth(registry.settings) };
   });
 
   tool('get_studio_config', 'Read the Studio configuration.', z.object({}), async () => {

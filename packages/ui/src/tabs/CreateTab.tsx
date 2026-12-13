@@ -1,7 +1,9 @@
-import { ArrowUpRight, Check, ChevronDown, Copy, Paperclip, Search, TriangleAlert } from 'lucide-react';
+import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, FolderPlus, Paperclip, Search, SlidersHorizontal, TriangleAlert } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { BackendControls } from '../components/BackendControls';
+import { BackendReadinessCard, getHttpReadinessItems, OnboardingCard, shouldShowOnboardingCard } from '../components/Onboarding';
+import type { ManageSection } from '../components/Onboarding';
 import { Empty, ErrorNotice, Field, SectionHeader, Thumb } from '../components/ui';
 import type { StudioClient } from '../lib/client';
 import type { CharacterEntry, CharacterPage, Settings, StudioBootstrap, StudioHealth } from '../lib/contracts';
@@ -16,10 +18,12 @@ type Category = { type: 'all' | 'none' } | { type: 'category'; name: string };
 const all: Category = { type: 'all' };
 const none: Category = { type: 'none' };
 
+const EXAMPLE_IDEA = '雨后黄昏的复古街角咖啡馆，暖色橱窗灯光映在湿润石板路上，一只橘猫蹲在窗边看雨';
+
 export function CreateTab({
   data, health, draft, setDraft, call, queue, host, saveSettings, onSubmit, copy,
   inventoryStale, backendChanging, refreshing, retryBootstrap,
-  probeBackend, openLaunchPage, onBackendAction,
+  probeBackend, openLaunchPage, onBackendAction, openManage, openGuide, ensureOutputDir,
 }: {
   data: StudioBootstrap; health?: StudioHealth; draft: OrderDraft; setDraft: Dispatch<SetStateAction<OrderDraft>>;
   call: StudioClient; queue: ThumbnailQueue; host: ReturnType<typeof hostActions>;
@@ -29,15 +33,21 @@ export function CreateTab({
   inventoryStale: boolean; backendChanging: boolean; refreshing: boolean; retryBootstrap: () => Promise<void>;
   probeBackend: (backendId: string) => Promise<void>; openLaunchPage: (url: string) => Promise<void>;
   onBackendAction: (backendId: string, action: BackendAction) => Promise<void>;
+  openManage?: (section: ManageSection) => void;
+  openGuide?: () => void;
+  ensureOutputDir?: () => Promise<boolean>;
 }) {
   const { registry, inventory } = data;
   const backendId = registry.settings.active_backend_id;
   const backend = registry.backends.find(({ id }) => id === backendId);
   const manual = backend?.type === 'manual';
+  const snapshot = backend && data.active_backend.id === backend.id ? data.backend_status : null;
+  const readinessItems = backend ? getHttpReadinessItems({ backend, registry, health, snapshot, workflowId: draft.workflowId }) : [];
+  const readinessCoversOutputDir = readinessItems.some(({ id }) => id === 'output_dir');
   const warnings = health ? [
-    !manual && !health.output_dir_available && '输出目录不可用',
+    !manual && !readinessCoversOutputDir && !health.output_dir_available && '输出目录不可用',
     registry.settings.local_loras_dir && !health.local_loras_dir_available && '本地 LoRA 目录不可用',
-  ].filter(Boolean) : [];
+  ].filter((value): value is string => Boolean(value)) : [];
   const [styleSearch, setStyleSearch] = useState('');
   const [tag, setTag] = useState('');
   const [characterSearch, setCharacterSearch] = useState('');
@@ -45,6 +55,15 @@ export function CreateTab({
   const [preferNew, setPreferNew] = useState(false);
   const [sending, setSending] = useState(false);
   const [messageUnsupported, setMessageUnsupported] = useState(false);
+  const [showAdvancedSelectors, setShowAdvancedSelectors] = useState(false);
+  const [charactersExpanded, setCharactersExpanded] = useState(false);
+  const [creatingDir, setCreatingDir] = useState(false);
+  const [probingFromChecklist, setProbingFromChecklist] = useState(false);
+  const [dismissingOnboarding, setDismissingOnboarding] = useState(false);
+  const showOnboarding = shouldShowOnboardingCard(registry);
+  const hasColabPreset = registry.backends.some(({ id, enabled }) => id === 'colab_tunnel' && enabled);
+  const hasLocalCharacterDir = Boolean(registry.settings.local_loras_dir.trim());
+  const showCharacterPicker = hasLocalCharacterDir || draft.characters.length > 0 || charactersExpanded;
   const fetchCharacters = useCallback((page: number, signal: AbortSignal) =>
     call('studio_list_characters', { page, pageSize: 36, backendId }, { signal }), [call, backendId, registry.settings.local_loras_dir]);
   const characters = usePages<CharacterEntry, CharacterPage>(fetchCharacters);
@@ -88,46 +107,127 @@ export function CreateTab({
     });
   }
 
+  function tryExampleOrder() {
+    const starterStyle = registry.styles.find(({ id }) => id === draft.styleId) ?? registry.styles[0];
+    setDraft((current) => {
+      const withStyle = starterStyle && !current.styleId ? selectStyle(current, starterStyle, registry) : current;
+      return { ...withStyle, idea: withStyle.idea.trim() ? withStyle.idea : EXAMPLE_IDEA };
+    });
+  }
+
+  function selectKrea2StarterWorkflow() {
+    const krea2Engine = registry.engines.find(({ id }) => id === 'krea2_int8');
+    const krea2Workflow = registry.workflows.find(({ id }) => id === 'krea2_standard_api')
+      ?? registry.workflows.find(({ engine_id }) => engine_id === 'krea2_int8');
+    if (!krea2Engine || !krea2Workflow) return;
+    update({
+      engineId: krea2Engine.id,
+      workflowId: krea2Workflow.id,
+      styleId: null,
+      aspect: defaultAspect(krea2Workflow, krea2Engine.aspect_resolutions),
+    });
+  }
+
+  async function handleCreateOutputDir() {
+    if (!ensureOutputDir || creatingDir) return;
+    setCreatingDir(true);
+    try { await ensureOutputDir(); }
+    finally { setCreatingDir(false); }
+  }
+
+  async function handleChecklistProbe() {
+    if (!backend || probingFromChecklist) return;
+    setProbingFromChecklist(true);
+    try { await probeBackend(backend.id); }
+    finally { setProbingFromChecklist(false); }
+  }
+
+  async function handleDismissOnboarding() {
+    if (dismissingOnboarding) return;
+    setDismissingOnboarding(true);
+    try { await saveSettings({ onboarding_dismissed: true }); }
+    finally { setDismissingOnboarding(false); }
+  }
+
+  const showEngineAndWorkflow = !manual || showAdvancedSelectors;
+
   return <>
-    <div className="selector-bar">
+    {showOnboarding && <OnboardingCard
+      hasColabPreset={hasColabPreset}
+      busy={backendChanging || dismissingOnboarding}
+      onTryExample={tryExampleOrder}
+      onSwitchColab={() => void saveSettings({ active_backend_id: 'colab_tunnel' })}
+      onOpenManage={(section) => openManage?.(section)}
+      onOpenGuide={() => openGuide?.()}
+      onDismiss={() => void handleDismissOnboarding()}
+    />}
+    <div className={`selector-bar${showEngineAndWorkflow ? '' : ' selector-bar-compact'}`}>
       <Field label="执行后端"><select value={backendId} disabled={backendChanging}
         onChange={(event) => void saveSettings({ active_backend_id: event.target.value })}>
         {!registry.backends.some(({ id, enabled }) => id === backendId && enabled) && <option value={backendId}>{backendId}</option>}
         {registry.backends.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
       </select></Field>
-      <Field label="底模引擎"><select value={engine?.id ?? ''} onChange={(event) => {
-        const selected = registry.engines.find(({ id }) => id === event.target.value);
-        const workflow = registry.workflows.find(({ engine_id }) => engine_id === selected?.id);
-        update({ engineId: selected?.id ?? '', workflowId: workflow?.id ?? '', styleId: null,
-          aspect: resolveAspect(aspect, workflow, selected?.aspect_resolutions) });
-      }}>
-        {!engine && <option value="">选择引擎</option>}
-        {registry.engines.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-      </select></Field>
-      <Field label="工作流"><select value={workflows.some(({ id }) => id === draft.workflowId) ? draft.workflowId : ''}
-        onChange={(event) => {
-          const workflow = workflows.find(({ id }) => id === event.target.value);
-          update({ workflowId: workflow?.id ?? '', styleId: null, aspect: defaultAspect(workflow, engine?.aspect_resolutions) });
+      {manual && <div className="selector-toggle">
+        <button type="button" className="button text-button" aria-expanded={showAdvancedSelectors}
+          onClick={() => setShowAdvancedSelectors((open) => !open)}>
+          <SlidersHorizontal size={14} aria-hidden="true" />
+          {showAdvancedSelectors ? '收起底模与工作流' : '展开底模与工作流（进阶）'}
+        </button>
+      </div>}
+      {showEngineAndWorkflow && <>
+        <Field label="底模引擎"><select value={engine?.id ?? ''} onChange={(event) => {
+          const selected = registry.engines.find(({ id }) => id === event.target.value);
+          const workflow = registry.workflows.find(({ engine_id }) => engine_id === selected?.id);
+          update({ engineId: selected?.id ?? '', workflowId: workflow?.id ?? '', styleId: null,
+            aspect: resolveAspect(aspect, workflow, selected?.aspect_resolutions) });
         }}>
-        <option value="" disabled>选择工作流</option>
-        {workflows.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-      </select></Field>
+          {!engine && <option value="">选择引擎</option>}
+          {registry.engines.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select></Field>
+        <Field label="工作流"><select value={workflows.some(({ id }) => id === draft.workflowId) ? draft.workflowId : ''}
+          onChange={(event) => {
+            const workflow = workflows.find(({ id }) => id === event.target.value);
+            update({ workflowId: workflow?.id ?? '', styleId: null, aspect: defaultAspect(workflow, engine?.aspect_resolutions) });
+          }}>
+          <option value="" disabled>选择工作流</option>
+          {workflows.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select></Field>
+      </>}
     </div>
     {backend && <BackendControls key={backend.id} backend={backend}
-      snapshot={data.active_backend.id === backend.id ? data.backend_status : null} global={global}
+      snapshot={snapshot} global={global}
       backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
-      probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction} />}
+      probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
+      onOpenGuide={openGuide} />}
+    {backend && readinessItems.length > 0 && <BackendReadinessCard
+      backend={backend}
+      items={readinessItems}
+      creatingDir={creatingDir}
+      probing={probingFromChecklist}
+      onCreateOutputDir={() => void handleCreateOutputDir()}
+      onOpenManage={(section) => openManage?.(section)}
+      onSelectKrea2Workflow={selectKrea2StarterWorkflow}
+      onProbe={() => void handleChecklistProbe()}
+    />}
     {inventoryStale && <div className="notice warning" role="status">
       后端同步状态待刷新。 <button className="button text-button" disabled={refreshing || backendChanging}
         onClick={() => void retryBootstrap()}>{refreshing ? '正在刷新…' : '重试刷新'}</button>
     </div>}
     {warnings.length > 0 &&
-      <p className="notice warning"><TriangleAlert size={16} aria-hidden="true" />
-        {warnings.join(' · ')}。可在「后端与路径」修改。</p>}
+      <div className="notice warning warning-row">
+        <span><TriangleAlert size={16} aria-hidden="true" />{warnings.join(' · ')}。</span>
+        <span className="button-row">
+          {!manual && !health?.output_dir_available && ensureOutputDir && <button type="button" className="button"
+            disabled={creatingDir} onClick={() => void handleCreateOutputDir()}>
+            <FolderPlus size={14} aria-hidden="true" />{creatingDir ? '正在创建…' : '一键创建输出目录'}</button>}
+          {openManage && <button type="button" className="button text-button" onClick={() => openManage('backends')}>前往「后端与路径」修改</button>}
+        </span>
+      </div>}
     <div className="create-layout">
       <div className="create-library">
         <section className="section">
           <SectionHeader title="画风卡片">
+            <span className="section-hint">点选画风会自带对应提示词写法{manual ? '' : '与工作流'}</span>
             {draft.styleId && <button className="button text-button" onClick={() => update({ styleId: null })}>清除画风</button>}
           </SectionHeader>
           <div className="filters">
@@ -147,7 +247,17 @@ export function CreateTab({
           </div> : <Empty>{registry.styles.length ? '没有匹配的画风。' : '可在管理页创建第一张画风卡片。'}</Empty>}
         </section>
         <section className="section">
-          <SectionHeader title="角色"><span className="muted">{draft.characters.length} / 2</span></SectionHeader>
+          <SectionHeader title="角色 LoRA（可选）">
+            <span className="muted">{draft.characters.length} / 2</span>
+          </SectionHeader>
+          {!showCharacterPicker ? <div className="collapsed-feature">
+            <p className="muted">未配置本地角色 LoRA 目录，不影响正常输出提示词或直接生图。</p>
+            <div className="button-row">
+              {openManage && <button type="button" className="button" onClick={() => openManage('backends')}>去配置角色目录</button>}
+              <button type="button" className="button text-button" onClick={() => setCharactersExpanded(true)}>
+                <ChevronRight size={14} aria-hidden="true" />展开查看</button>
+            </div>
+          </div> : <>
           <div className="pills" aria-label="角色分类">
             <button className="pill" aria-pressed={category.type === 'all'} onClick={() => setCategory(all)}>全部</button>
             {(characters.page?.categories ?? []).map((name) => <button key={name} className="pill"
@@ -190,10 +300,11 @@ export function CreateTab({
               })}
             </div>}
             {!visibleCharacters.length && !characters.loading && !characters.error &&
-              <Empty>{characters.hasMore ? '已加载的角色里没有匹配项，可继续加载。' : '没有匹配的角色。'}</Empty>}
+              <Empty>{characters.hasMore ? '已加载的角色里没有匹配项，可继续加载。' : hasLocalCharacterDir ? '当前目录下没有匹配的角色 LoRA。' : '未配置本地角色目录（可在「管理 → 后端与路径」设置 local_loras_dir）。'}</Empty>}
             {characters.loading && <p className="muted status" role="status">正在加载角色…</p>}
             {characters.hasMore && <button className="button load-more" disabled={characters.loading} onClick={characters.more}>
               <ChevronDown size={16} aria-hidden="true" />加载更多</button>}
+          </>}
           </>}
         </section>
       </div>
@@ -221,6 +332,7 @@ export function CreateTab({
     <div className="action-bar">
       <div className="action-info">
         <p>{order?.summary ?? (inventoryStale ? '刷新后可继续下单。' : '请选择有效的引擎和工作流。')}</p>
+        {manual && <small>提示词与配方模式：发送后 Agent 将输出可复制的英文提示词与参数，不会调用显卡生图。</small>}
         {!global && canMessage && <label className="check small">
           <input type="checkbox" checked={preferNew} onChange={(event) => setPreferNew(event.target.checked)} />{manual ? '在新对话中输出配方' : '在新对话中生图'}</label>}
         {!canMessage && <small>复制后可粘贴到对话中下单。</small>}

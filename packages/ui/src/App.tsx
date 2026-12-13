@@ -1,6 +1,8 @@
-import { CircleAlert, Images, Layers3, Palette, SlidersHorizontal, X } from 'lucide-react';
+import { CircleAlert, CircleHelp, Images, Layers3, Palette, SlidersHorizontal, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SetStateAction } from 'react';
+import { GuideDrawer } from './components/Onboarding';
+import type { ManageSection } from './components/Onboarding';
 import { Dialog, ErrorNotice, Field, Tabs } from './components/ui';
 import { createStudioClient, errorText } from './lib/client';
 import type { StudioClient } from './lib/client';
@@ -64,15 +66,21 @@ function Session({ reconnect }: { reconnect: () => void }) {
   </div>;
 }
 
-function Brand() {
+function Brand({ onOpenGuide }: { onOpenGuide?: () => void }) {
   return <div className="brand">
-    <span className="brand-icon"><Layers3 size={19} strokeWidth={1.65} aria-hidden="true" /></span>
-    <h1>AI Image Studio</h1>
+    <div className="brand-mark">
+      <span className="brand-icon"><Layers3 size={19} strokeWidth={1.65} aria-hidden="true" /></span>
+      <h1>AI Image Studio</h1>
+    </div>
+    {onOpenGuide && <button type="button" className="button guide-trigger" onClick={onOpenGuide}>
+      <CircleHelp size={15} aria-hidden="true" />使用指南</button>}
   </div>;
 }
 
 function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
   const [tab, setTab] = useState<Tab>('create');
+  const [manageSection, setManageSection] = useState<ManageSection>('styles');
+  const [guideOpen, setGuideOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<StudioSnapshot>();
   const latest = useRef<StudioSnapshot | undefined>(undefined);
   const data = snapshot?.data;
@@ -192,6 +200,25 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
     main.current?.scrollTo({ top: 0 });
   }
 
+  function openManage(section: ManageSection) {
+    setStyleSeed(null);
+    setManageSection(section);
+    setTab('manage');
+    main.current?.scrollTo({ top: 0 });
+  }
+
+  async function ensureOutputDir() {
+    try {
+      const result = await afterPendingWrites(() => call('studio_ensure_output_dir', {}));
+      setHealth(result.health);
+      notify(result.created ? '已创建作品输出目录。' : '作品输出目录已就绪。');
+      return true;
+    } catch (error) {
+      notify(errorText(error), true);
+      return false;
+    }
+  }
+
   async function copy(text: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -291,7 +318,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
 
   function saveStyle(detail: GalleryDetail) {
     if (!data) return;
-    changeTab('manage');
+    openManage('styles');
     setStyleSeed(galleryToStyle(detail, data.registry));
   }
 
@@ -308,7 +335,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
 
   return <div className="shell">
     <header className="app-header">
-      <Brand />
+      <Brand onOpenGuide={() => setGuideOpen(true)} />
       <Tabs items={tabs} value={tab} onChange={changeTab} label="工作台" prefix="studio" className="main-tabs" />
     </header>
     <main ref={main} className="shell-main">
@@ -323,13 +350,21 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
         {snapshot && tab === 'create' && <CreateTab data={snapshot.data} health={health} draft={draft ?? initialOrder(snapshot.data.registry)}
           setDraft={changeDraft} call={call} queue={queue} host={host.actions} saveSettings={saveSettings} onSubmit={submit} copy={copy}
           probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
-          inventoryStale={snapshot.inventoryStale} backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap} />}
+          inventoryStale={snapshot.inventoryStale} backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
+          openManage={openManage} openGuide={() => setGuideOpen(true)} ensureOutputDir={ensureOutputDir} />}
         {data && tab === 'manage' && <ManageTab registry={data.registry} health={health} call={call} queue={queue}
-          persist={persist} saveSettings={saveSettings} styleSeed={styleSeed} notify={notify} openExternal={openLaunchPage} />}
+          persist={persist} saveSettings={saveSettings} styleSeed={styleSeed} notify={notify} openExternal={openLaunchPage}
+          section={manageSection} onSectionChange={setManageSection} ensureOutputDir={ensureOutputDir} />}
         {data && tab === 'gallery' && <GalleryTab registry={data.registry} call={call} queue={queue}
-          copy={copy} reuse={reuse} saveStyle={saveStyle} openOriginal={openOriginal} />}
+          copy={copy} reuse={reuse} saveStyle={saveStyle} openOriginal={openOriginal} openManage={openManage} />}
       </div>
     </main>
+    {guideOpen && <GuideDrawer
+      onboardingDismissed={Boolean(data?.registry.settings.onboarding_dismissed)}
+      onClose={() => setGuideOpen(false)}
+      onOpenManage={openManage}
+      onReopenOnboarding={() => void saveSettings({ onboarding_dismissed: false })}
+    />}
     {toast && <div className={`toast ${toast.error ? 'error' : ''}`}>
       {toast.error && <CircleAlert size={17} aria-hidden="true" />}
       <span role={toast.error ? 'alert' : 'status'}>{toast.text}</span>

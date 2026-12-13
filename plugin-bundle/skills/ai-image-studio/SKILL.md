@@ -18,7 +18,7 @@ description: 打开 AI Image Studio 工作台，处理 studio_order_v1 下单、
 1. 收到 `studio_order_v1` 或用户直接指定画风时，先调用 `get_studio_config`，核对后端、引擎、工作流和画风。若工作流 ID 在 `omitted_workflow_ids` 中，调用 `studio_get_workflow` 传入该 ID 取回完整记录。遇到 `inline_image` 时，请用户改用文件引用后重新导入，不猜测节点映射。
 2. 仅当 `pre_gen_ask` 为真时，询问 2–3 个简短的造型、光影或构图问题。结合用户要求、`style.prompt_guide`、角色触发词和工作流，按主体 → 镜头 → 光线 → 背景 → 色调 → 风格写英文；多角色按左右位置分别描述发色、瞳色、服装和动作。未要求时不加字、签名或水印。逆光可用柔和面部补光；海报标题尽量用明确的短词。
 3. `workers/k2_prompt_cli.py` 是可选词库工具，仅当 `settings.k2_plugin_dir` 非空且目录存在时才调用，传入 `--plugin-dir`。未配置或工具不可用时直接按画风指南润色。
-4. **manual（默认）**：只交付可复制的英文正向/负向提示词、画幅尺寸、种子、采样和 LoRA 配方；不探活、不提交图片任务、不创建虚假图片条目。第三方权重只列需求。
+4. **manual（默认）**：只交付可复制的英文正向/负向提示词、画幅尺寸、种子、采样和 LoRA 配方；不探活、不提交图片任务、不创建虚假图片条目。第三方权重只列需求。交付后用 1 句话简短提示用户：可将提示词直接复制到即梦、Midjourney、网页 ComfyUI 等外部生图工具使用；若想在本工作台直接出图，可在面板顶部切换本地 ComfyUI 或 Google Colab 后端。
 
 ## ComfyUI 与 Colab
 

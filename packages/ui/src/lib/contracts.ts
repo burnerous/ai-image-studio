@@ -85,6 +85,7 @@ export interface StudioTools {
   studio_save_backend: [{ backend: Backend; overwrite?: boolean }, Saved];
   studio_delete_backend: [ById, Deleted];
   studio_update_settings: [{ settings: Partial<Settings> }, { settings: Settings }];
+  studio_ensure_output_dir: [Empty, { output_dir: string; created: boolean; health: StudioHealth }];
   studio_list_preset_packs: [Record<string, never>, { packs: PresetPack[] }];
   studio_install_preset_pack: [{ packId: string; overwrite?: boolean }, ReturnType<typeof mergePresetPack>];
 }

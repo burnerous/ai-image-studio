@@ -4,12 +4,14 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { emptyBackendInventory, createDefaultRegistry } from '../../server/src/defaults.js';
 import { applySavedSettings, readConfirmedBackend } from '../src/App';
+import { getHttpReadinessItems, GuideDrawer, shouldShowOnboardingCard } from '../src/components/Onboarding';
 import type { StudioClient } from '../src/lib/client';
 import type { StudioBootstrap, StudioHealth } from '../src/lib/contracts';
 import { attachOrder, hostActions, isUnsupportedAction, sendOrder } from '../src/lib/host';
 import { buildOrder, defaultAspect, initialOrder } from '../src/lib/order';
 import { ThumbnailQueue } from '../src/lib/thumbnails';
 import { CreateTab } from '../src/tabs/CreateTab';
+import { GalleryEmptyState } from '../src/tabs/GalleryTab';
 
 function bootstrap(): StudioBootstrap {
   const registry = createDefaultRegistry();
@@ -170,5 +172,95 @@ describe('custom engine aspects', () => {
 
     engine.aspect_resolutions = {};
     expect(buildOrder({ ...draft, aspect: '16:9' }, data.registry, [])?.payload.studio_order_v1.aspect).toBe('16:9');
+  });
+});
+
+describe('onboarding and readiness guidance', () => {
+  function freshBootstrap(): StudioBootstrap {
+    const registry = createDefaultRegistry();
+    return {
+      registry,
+      active_backend: registry.backends[0],
+      backend_status: null,
+      inventory: emptyBackendInventory(),
+      counts: { backends: registry.backends.length, engines: registry.engines.length, styles: registry.styles.length, workflows: registry.workflows.length },
+    };
+  }
+
+  it('shows starter onboarding, collapses manual advanced controls and optional character picker for fresh installs', () => {
+    const data = freshBootstrap();
+    expect(shouldShowOnboardingCard(data.registry)).toBe(true);
+    const html = renderCreate(data);
+    expect(html).toContain('本身不自带免费显卡');
+    expect(html).toContain('填入一条示例灵感试试');
+    expect(html).toContain('展开底模与工作流（进阶）');
+    expect(html).not.toContain('底模引擎');
+    expect(html).toContain('未配置本地角色 LoRA 目录，不影响正常输出提示词或直接生图');
+
+    data.registry.settings.onboarding_dismissed = true;
+    expect(shouldShowOnboardingCard(data.registry)).toBe(false);
+    expect(renderCreate(data)).not.toContain('先选你的玩法，1 分钟上手');
+
+    data.registry.settings.onboarding_dismissed = false;
+    data.registry.settings.active_backend_id = 'colab_tunnel';
+    expect(shouldShowOnboardingCard(data.registry)).toBe(false);
+  });
+
+  it('computes actionable readiness items for Colab and hides them once configured and ready', () => {
+    const data = freshBootstrap();
+    const colab = data.registry.backends.find(({ id }) => id === 'colab_tunnel')!;
+    data.registry.settings.active_backend_id = colab.id;
+    data.active_backend = colab;
+
+    const initialItems = getHttpReadinessItems({
+      backend: colab,
+      registry: data.registry,
+      health: { output_dir_available: false, local_loras_dir_available: false, k2_plugin_dir_available: false },
+      snapshot: null,
+      workflowId: 'starter_t2i',
+    });
+    expect(initialItems.map(({ id }) => id)).toEqual(['placeholder_url', 'output_dir', 'krea2_pack']);
+
+    const colabHtml = renderCreate(data, {
+      health: { output_dir_available: false, local_loras_dir_available: false, k2_plugin_dir_available: false },
+    });
+    expect(colabHtml).toContain('一键创建目录');
+    expect(colabHtml).toContain('去导入 Krea-2 预设包');
+
+    if (colab.type === 'http_comfy') colab.base_url = 'https://demo-run.trycloudflare.com';
+    data.registry.engines.push({ id: 'krea2_int8', name: 'Krea-2', family: 'krea2', core_models: {}, aspect_resolutions: { '1:1': [1024, 1024] } });
+    data.registry.workflows.push({ id: 'krea2_standard_api', name: 'Krea 2 Turbo 标准 API（无 LoRA）', engine_id: 'krea2_int8', mode: 'template', preset_key: 'raw' });
+
+    const needSwitch = getHttpReadinessItems({
+      backend: colab,
+      registry: data.registry,
+      health: { output_dir_available: true, local_loras_dir_available: false, k2_plugin_dir_available: false },
+      snapshot: null,
+      workflowId: 'starter_t2i',
+    });
+    expect(needSwitch.map(({ id }) => id)).toEqual(['colab_workflow', 'probe']);
+
+    const ready = getHttpReadinessItems({
+      backend: colab,
+      registry: data.registry,
+      health: { output_dir_available: true, local_loras_dir_available: false, k2_plugin_dir_available: false },
+      snapshot: { status: 'ready', summary: 'HTTP 200', source: 'http_probe', updated_at: '2026-12-13T00:00:00.000Z' },
+      workflowId: 'krea2_standard_api',
+    });
+    expect(ready).toEqual([]);
+  });
+
+  it('renders the guide drawer and manual gallery guidance copy', () => {
+    const guideHtml = renderToStaticMarkup(createElement(GuideDrawer, {
+      onboardingDismissed: true, onClose: vi.fn(), onOpenManage: vi.fn(), onReopenOnboarding: vi.fn(),
+    }));
+    expect(guideHtml).toContain('四个核心概念');
+    expect(guideHtml).toContain('在创作页重新显示新手起步卡');
+
+    const galleryHtml = renderToStaticMarkup(createElement(GalleryEmptyState, {
+      hasFilters: false, manual: true, outputDir: 'D:/Outputs', openManage: vi.fn(),
+    }));
+    expect(galleryHtml).toContain('当前处于「提示词与配方模式」');
+    expect(galleryHtml).toContain('去配置出图后端');
   });
 });

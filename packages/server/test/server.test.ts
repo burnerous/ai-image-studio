@@ -16,7 +16,7 @@ const appOnly = [
   'studio_save_workflow', 'studio_delete_workflow', 'studio_inspect_comfy_api', 'studio_import_comfy_api',
   'studio_save_engine', 'studio_delete_engine', 'studio_save_backend', 'studio_delete_backend',
   'studio_list_gallery', 'studio_get_gallery_meta', 'studio_update_settings', 'studio_probe_backend',
-  'studio_list_preset_packs', 'studio_install_preset_pack',
+  'studio_list_preset_packs', 'studio_install_preset_pack', 'studio_ensure_output_dir',
 ];
 
 describe('backend launch URL', () => {
@@ -674,5 +674,27 @@ describe('AI Image Studio over MCP', () => {
     expect(second.items[1].trigger_summary.length).toBeLessThanOrEqual(400);
     const tooMany = await client.callTool({ name: 'studio_list_characters', arguments: { pageSize: 201 } });
     expect(tooMany.isError).toBe(true);
+  });
+
+  it('creates the configured output directory on explicit request and persists onboarding dismissal', async () => {
+    const missingDir = join(temp(), 'nested', 'outputs');
+    const updated = await call('studio_update_settings', { settings: { output_dir: missingDir, onboarding_dismissed: true } });
+    expect(updated.structuredContent).toMatchObject({ settings: { output_dir: missingDir, onboarding_dismissed: true } });
+    expect((await call('open_studio')).structuredContent).toMatchObject({ health: { output_dir_available: false } });
+
+    const created = await call('studio_ensure_output_dir');
+    expect(created.structuredContent).toMatchObject({
+      output_dir: missingDir, created: true, health: { output_dir_available: true },
+    });
+    const existing = await call('studio_ensure_output_dir');
+    expect(existing.structuredContent).toMatchObject({
+      output_dir: missingDir, created: false, health: { output_dir_available: true },
+    });
+
+    const filePath = join(temp(), 'not-a-dir.txt');
+    await writeFile(filePath, 'occupied', 'utf8');
+    await call('studio_update_settings', { settings: { output_dir: filePath } });
+    const rejected = await client.callTool({ name: 'studio_ensure_output_dir', arguments: {} });
+    expect(rejected).toMatchObject({ isError: true, structuredContent: { error: { code: 'output_dir_not_directory' } } });
   });
 });

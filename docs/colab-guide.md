@@ -1,5 +1,7 @@
 # Google Colab 远程 GPU 接入指南（无需 `colab-monitor`）
 
+> 第一次使用本插件？建议先花 2 分钟看一遍 [零基础上手指南](getting-started.md)，了解面板的 4 个核心概念与 3 条使用路线。
+
 AI Image Studio 的远程 Colab 方案**不依赖任何第三方 Colab 自动化插件**。你只需在 Google Colab 中运行仓库内置的脱敏启动笔记本 `plugin-bundle/notebooks/Krea2-Boot.ipynb`，通过临时 HTTPS 隧道将 ComfyUI 暴露给本地的 `http_comfy` 后端即可直连出图。
 
 ---
@@ -36,11 +38,11 @@ AI Image Studio 的远程 Colab 方案**不依赖任何第三方 Colab 自动化
 2. 编辑预置的 **Colab ComfyUI（Cloudflare 隧道）** 后端（类型为 `http_comfy`，默认已启用）：
    - 将 **服务地址（`base_url`）** 从占位地址更新为 Colab 控制台打印的 `https://*.trycloudflare.com` 地址。
    - 可选：若你在 Google Drive 保存了自己的笔记本副本，可将副本的 Colab 浏览器地址覆盖填入 **启动页链接（`launch_url`）**，以后可直接点面板顶部「打开启动页」一键跳回你自己的笔记本（默认已指向本仓库公开版 `Krea2-Boot.ipynb`）。
-   - 保存后在面板顶部切换当前活动后端为 **Colab ComfyUI（Cloudflare 隧道）**；若提示 `输出目录不可用`，顺手将 `output_dir` 改为本机已存在的目录。
-3. 点击面板顶部的 **在线探测**：本机 MCP Server 会发起一次 5 秒只读健康探测（`GET /system_stats`），确认 ComfyUI 已在线就绪。
-4. 在 **管理（Manage） -> 内置预设包** 中点击 **导入预设包** 加载 **Krea-2 进阶预设包**（不会自动下载模型，仅写入 Krea-2 引擎、工作流与画风定义）。
-5. 回到 **创作下单台（Create）**：
-   - 将 **工作流** 切换为 **`Krea 2 Turbo 标准 API（无 LoRA）`**（或 `krea2_raw` 零 LoRA 模板）；注意不要停留在默认的通用示例工作流 `starter_t2i`（该示例引用了 SD 1.5 checkpoint，Colab 笔记本只拉取 Krea-2 权重）。
+   - 保存后在面板顶部切换当前活动后端为 **Colab ComfyUI（Cloudflare 隧道）**；此时顶部会自动展示 **「就绪检查清单」**，若提示 `输出目录不可用`，直接点 **「一键创建目录」** 或改为本机已有文件夹即可。
+3. 在 **管理（Manage） -> 内置预设包** 中点击 **导入预设包** 加载 **Krea-2 进阶预设包**（不会自动下载模型，仅写入 Krea-2 引擎、工作流与画风定义）。
+4. 回到 **创作下单台（Create）**：
+   - 按检查清单点 **「一键切到 Krea-2 无 LoRA 工作流」**（或手动选择 **`Krea 2 Turbo 标准 API（无 LoRA）`** / `krea2_raw`）；注意不要停留在默认的通用示例工作流 `starter_t2i`（该示例引用了 SD 1.5 checkpoint，Colab 笔记本只拉取 Krea-2 权重）。
+   - 点击面板顶部的 **在线探测**：本机 MCP Server 会发起一次 5 秒只读健康探测（`GET /system_stats`），确认 ComfyUI 已在线就绪（清单完成后会自动收起）。
    - 任选一个零 LoRA 画风（提供 `prompt_guide` 润色指导），输入构想并下单，即可直连 Colab ComfyUI 出图、自动下载成品 PNG 与 `_meta.json` 到你的本地输出目录。
 
 ---
