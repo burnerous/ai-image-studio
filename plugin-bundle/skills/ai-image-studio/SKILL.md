@@ -34,7 +34,7 @@ description: 打开 AI Image Studio 工作台，处理 studio_order_v1 下单、
 2. 提交前用各节点的 `/object_info/<节点名>` 核实服务端允许的文件名：`UNETLoader.unet_name`、`CLIPLoader.clip_name`、`VAELoader.vae_name`、`CheckpointLoaderSimple.ckpt_name` 和 `LoraLoader.lora_name`。比较时统一斜杠，但匹配后必须将返回的原始文件名（包含 Windows 反斜杠等确切分隔符）写入 API 图，再提交 `POST /prompt`；不要提交比较用的规范化字符串，也不要用同名文件盲替。
 3. 解析实际使用的 LoRA（画风覆盖或工作流默认，加上用户选择的角色 LoRA）。没找到时列出缺失文件，征得用户同意后改用 `raw` 或零 LoRA 标准 API；明确说明哪些角色或风格效果不再保留。安装预设包不会安装权重，不自动上传本地 LoRA。
 4. `comfy_api` 按 `node_mapping` 修改提示词、画幅、种子（遵循 `seed_field`）与保存前缀。Krea-2 模板按注册表字段组装 API 图，内置默认模板可在本机使用 `workers/colab_krea2_worker.py` 的 `build_api_prompt` 构图（只用构图函数，不调用旧版远程启动或生成函数）。先验证模型路径、节点、LoRA 链和采样参数；显存不足时先关闭二段放大或降低分辨率，不把 4K 作为默认保证。
-5. 向所选后端的 `POST /prompt` 提交 `{"prompt": graph}`，轮询 `/history/{prompt_id}`，按返回的文件名、子目录和类型通过 `/view` 拉取成品。报告实际完成数量和失败原因，不因提交成功就认定已生成。
+5. 向所选后端的 `POST /prompt` 提交 `{"prompt": graph}`，轮询 `/history/{prompt_id}`，按返回的文件名、子目录和类型通过 `/view` 拉取成品。`base_url` 为 ComfyUI 服务根目录，`system_stats`、`object_info/<节点名>`、`prompt`、`history/{prompt_id}`、`view` 均基于 `base_url` 相对拼接并保留反代子路径前缀（如 `https://host/comfy/` → `https://host/comfy/prompt`）。报告实际完成数量和失败原因，不因提交成功就认定已生成。
 
 ## 成品归档
 

@@ -78,7 +78,7 @@ export function getHttpReadinessItems({
     items.push({
       id: 'probe',
       title: '在线探测确认 ComfyUI 已连通',
-      detail: '点击「在线探测」测试连接（5 秒只读检查），状态变绿后即可直接下单生图。',
+      detail: '点击「在线探测」测试 ComfyUI 服务连通性（5 秒只读检查，不含模型依赖校验），连通后再下单生图。',
     });
   }
   return items;
@@ -107,7 +107,7 @@ export function OnboardingCard({
       </div>
     </div>
     <p className="onboarding-lead">
-      <strong>先说清楚：</strong>本插件是可视化出图工作台，<strong>本身不自带免费显卡</strong>。默认处于「提示词与配方模式」，零配置就能产出专业英文提示词；连上你自己的本地 ComfyUI 或 Google Colab 即可直接出图。
+      本插件是可视化出图工作台，<strong>本身不自带免费显卡</strong>。默认的「提示词与配方模式」无需配置后端。你也可以连接本地 ComfyUI 或 Google Colab，出图前请确认所选工作流及其模型已就绪。
     </p>
     <div className="route-grid">
       <article className="route-card route-current">
@@ -117,12 +117,12 @@ export function OnboardingCard({
       </article>
       <article className="route-card">
         <div className="route-head"><strong>② 连接本地 ComfyUI</strong><span className="badge">有独立显卡</span></div>
-        <p>已在本机或局域网运行 ComfyUI（如 <code>127.0.0.1:8188</code>）？前往启用 HTTP 后端并探测连通，即可在面板直接生图并自动归档。</p>
+        <p>已在本机或局域网运行 ComfyUI（如 <code>127.0.0.1:8188</code>）？启用 HTTP 后端并探测连通性，再确认工作流所需的模型是否已安装。</p>
         <button type="button" className="button" onClick={() => onOpenManage('backends')}><Wrench size={14} aria-hidden="true" />去启用本地 ComfyUI</button>
       </article>
       <article className="route-card">
         <div className="route-head"><strong>③ 使用 Google Colab 云端 GPU</strong><span className="badge">免本地显卡</span></div>
-        <p>电脑没显卡但想直接生图？切到预置 Colab 后端，按顶部清单 3 步启动内置笔记本并填入临时隧道地址即可。</p>
+        <p>使用云端 GPU 时，切到预置 Colab 后端，按清单启动内置笔记本，再填入临时隧道地址并探测连通性。</p>
         {hasColabPreset
           ? <button type="button" className="button" disabled={busy} onClick={onSwitchColab}><ExternalLink size={14} aria-hidden="true" />切到 Colab 查看步骤</button>
           : <button type="button" className="button" onClick={() => onOpenManage('backends')}><Wrench size={14} aria-hidden="true" />去配置 Colab 后端</button>}
@@ -146,8 +146,8 @@ export function BackendReadinessCard({
   if (!items.length) return null;
   return <section className="readiness-card" aria-label="后端就绪检查清单">
     <div className="readiness-head">
-      <strong>「{backend.name}」还差 {items.length} 步即可直接出图</strong>
-      <small>按顺序完成下方几步即可，完成后本清单会自动收起。</small>
+      <strong>「{backend.name}」待完成的基础设置（{items.length} 项）</strong>
+      <small>完成下方设置后，清单会自动收起。出图前还需确认所选工作流及其模型已就绪。</small>
     </div>
     <ol className="readiness-list">
       {items.map((item) => <li key={item.id} className="readiness-item">

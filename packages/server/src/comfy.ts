@@ -1,17 +1,136 @@
+import { StudioError } from './errors.js';
 import { parseUtf8Json } from './json.js';
 import { comfyGraphSchema, comfyPromptFields, comfySeedFields, isComfyLoraAnchor, isComfySaveNode, linkedComfyNode, workflowSchema } from './schema.js';
 import type { ComfyGraph, NodeMapping } from './schema.js';
 
-export function parseComfyApi(raw: unknown): ComfyGraph {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const FLOAT_PARAM_RE = /(?:^|_)(?:weight|strength|ratio|scale|factor|blend|alpha|amount|prob|percent|denoise|sigma|cfg|multiplier|coeff)(?:$|_)/i;
+const STRICT_PROVIDER_FIELDS = new Set(['value', 'int', 'number', ...comfySeedFields]);
+const BRANCH_VALUE_FIELDS = /^(?:on_true|on_false|true|false|input|in|a|b|x|y|default|fallback|branch|item|opt|option|case|select|value|int|number)(?:_?\d+)?$/i;
+const NON_VALUE_LINK_FIELDS = /^(?:switch|select|selector|index|idx|cond|condition|bool|boolean|mask|mode|enable|enabled|model|clip|vae|latent|image|images|samples|conditioning|positive|negative)$/i;
+
+function isHeuristicSeedField(field: string): boolean {
+  return /seed/i.test(field) && !FLOAT_PARAM_RE.test(field);
+}
+
+function isExactSafeIntegerToken(source: string, parsed: number): boolean {
+  return Number.isSafeInteger(parsed) && /^-?\d+$/.test(source) && BigInt(source) === BigInt(parsed);
+}
+
+function assertSafeSeedNumber(value: number, rawSource: string | undefined, location: string): void {
+  if (Number.isSafeInteger(value) && (rawSource === undefined || isExactSafeIntegerToken(rawSource, value))) return;
+  const detail = rawSource === undefined ? 'the value may already have been rounded' : 'the JSON token must be an exact integer';
+  throw new StudioError(
+    'unsafe_seed_integer',
+    `${location} unsafe integer seed ${rawSource ?? value} (${detail}). Use an integer within ±${Number.MAX_SAFE_INTEGER} and re-import the workflow.`,
+  );
+}
+
+function seedUpstreamInspection(inputs: ComfyGraph[string]['inputs']) {
+  const entries = Object.entries(inputs);
+  const links = entries.filter(([field, value]) =>
+    linkedComfyNode(value) !== undefined && !NON_VALUE_LINK_FIELDS.test(field) && !FLOAT_PARAM_RE.test(field));
+
+  const numbers: [string, number][] = [];
+  for (const [field, value] of entries) {
+    if (typeof value !== 'number') continue;
+    const isExplicitProvider = STRICT_PROVIDER_FIELDS.has(field) || isHeuristicSeedField(field);
+    const isBranchLiteral = BRANCH_VALUE_FIELDS.test(field) && !FLOAT_PARAM_RE.test(field) && !NON_VALUE_LINK_FIELDS.test(field);
+    if (isExplicitProvider || isBranchLiteral || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+      numbers.push([field, value]);
+    }
+  }
+
+  if (links.length === 0 && numbers.length === 0) {
+    const soleNumbers = entries.filter((entry): entry is [string, number] => typeof entry[1] === 'number');
+    if (soleNumbers.length === 1 && !FLOAT_PARAM_RE.test(soleNumbers[0][0]) && !NON_VALUE_LINK_FIELDS.test(soleNumbers[0][0])) {
+      numbers.push(soleNumbers[0]);
+    }
+  }
+
+  return { links, numbers };
+}
+
+export function assertSafeComfySeeds(
+  graph: ComfyGraph,
+  rawData?: unknown,
+  numericSources?: WeakMap<object, Map<string, string>>,
+  mapping?: Partial<NodeMapping>,
+): void {
+  const rawSource = (nodeId: string, field: string) => {
+    const rawNode = isRecord(rawData) ? rawData[nodeId] : undefined;
+    const inputs = isRecord(rawNode) ? rawNode.inputs : undefined;
+    return isRecord(inputs) ? numericSources?.get(inputs)?.get(field) : undefined;
+  };
+  const literals: { nodeId: string; field: string; value: number }[] = [];
+  for (const [nodeId, node] of Object.entries(graph)) {
+    for (const [field, value] of Object.entries(node.inputs)) {
+      const strict = comfySeedFields.includes(field) || (nodeId === mapping?.seed_node_id && field === mapping?.seed_field);
+      const heuristicSeed = !strict && isHeuristicSeedField(field);
+      if (typeof value === 'number' && (strict || heuristicSeed)) {
+        literals.push({ nodeId, field, value });
+      }
+      const linked = strict || heuristicSeed ? linkedComfyNode(value) : undefined;
+      if (linked === undefined) continue;
+      const pending = [linked];
+      const visited = new Set<string>();
+      while (pending.length) {
+        const upstreamId = pending.pop()!;
+        if (visited.has(upstreamId) || !Object.hasOwn(graph, upstreamId)) continue;
+        visited.add(upstreamId);
+        const { links, numbers } = seedUpstreamInspection(graph[upstreamId].inputs);
+        for (const [upstreamField, upstreamValue] of numbers) {
+          assertSafeSeedNumber(upstreamValue, rawSource(upstreamId, upstreamField),
+            `Node ${nodeId} field "${field}" links to node ${upstreamId} field "${upstreamField}" with`);
+        }
+        for (const [, linkValue] of links) {
+          const next = linkedComfyNode(linkValue);
+          if (next !== undefined) pending.push(next);
+        }
+      }
+    }
+  }
+  // Check linked seeds first so a provider's own seed field can be reported with its consumer.
+  for (const { nodeId, field, value } of literals) {
+    assertSafeSeedNumber(value, rawSource(nodeId, field), `Node ${nodeId} field "${field}" has`);
+  }
+}
+
+export function hasUnsafeComfySeeds(graph: ComfyGraph, mapping?: Partial<NodeMapping>): boolean {
+  try {
+    assertSafeComfySeeds(graph, undefined, undefined, mapping);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function parseComfyApi(raw: unknown, mapping?: Partial<NodeMapping>): ComfyGraph {
   let data: unknown = raw;
+  const numericSources = new WeakMap<object, Map<string, string>>();
   if (typeof raw === 'string') {
     try {
-      data = parseUtf8Json(raw);
+      data = parseUtf8Json(raw, function (key, value, context) {
+        if (typeof value === 'number' && typeof context?.source === 'string' && this && typeof this === 'object') {
+          let fields = numericSources.get(this);
+          if (!fields) {
+            fields = new Map<string, string>();
+            numericSources.set(this, fields);
+          }
+          fields.set(key, context.source);
+        }
+        return value;
+      });
     } catch (error) {
       throw new Error('The ComfyUI API input is not valid JSON', { cause: error });
     }
   }
-  return comfyGraphSchema.parse(data);
+  const graph = comfyGraphSchema.parse(data);
+  assertSafeComfySeeds(graph, data, numericSources, mapping);
+  return graph;
 }
 
 interface InputCandidate { node_id: string; field: string }
@@ -45,7 +164,7 @@ export function inspectComfyApi(raw: unknown) {
     if (typeof node.inputs.width === 'number') candidates.width.push({ node_id: id, field: 'width' });
     if (typeof node.inputs.height === 'number') candidates.height.push({ node_id: id, field: 'height' });
     for (const field of comfySeedFields) {
-      if (typeof node.inputs[field] === 'number' && Number.isInteger(node.inputs[field])) candidates.seed.push({ node_id: id, field });
+      if (typeof node.inputs[field] === 'number' && Number.isSafeInteger(node.inputs[field])) candidates.seed.push({ node_id: id, field });
     }
     if (/save.?image/i.test(node.class_type) && isComfySaveNode(node)) candidates.save.push(id);
     return { id, class_type: node.class_type, ...(title === undefined ? {} : { title }), input_fields };

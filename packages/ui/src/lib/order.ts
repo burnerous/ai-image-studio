@@ -40,8 +40,17 @@ export function resolveAspect(preferred: string, workflow: WorkflowSummary | und
   return preferred && supportsAspect(preferred, resolutions) ? preferred : defaultAspect(workflow, resolutions);
 }
 
-function isStarterStyle(style: Style) {
+export function isStarterStyle(style: Pick<Style, 'engine_id' | 'workflow_id'>) {
   return style.engine_id === 'universal_comfy' && style.workflow_id === 'starter_t2i';
+}
+
+export function isStyleCompatible(
+  style: Pick<Style, 'engine_id' | 'workflow_id'>,
+  engineId: string | undefined,
+  workflowId: string | undefined,
+) {
+  return Boolean(engineId && workflowId)
+    && (isStarterStyle(style) || (style.engine_id === engineId && style.workflow_id === workflowId));
 }
 
 export function selectStyle(draft: OrderDraft, style: Style, registry: StudioRegistry): OrderDraft {
@@ -81,7 +90,7 @@ export function buildOrder(draft: OrderDraft, registry: StudioRegistry, inventor
   const paths = new Set(inventory.map((path) => path.replaceAll('\\', '/')));
   const known = new Map(loaded.map((entry) => [entry.lora_rel, entry.synced]));
   const style = registry.styles.find((style) => style.id === draft.styleId
-    && (isStarterStyle(style) || (style.engine_id === engine.id && style.workflow_id === workflow.id)));
+    && isStyleCompatible(style, engine.id, workflow.id));
   const payload = {
     studio_order_v1: {
       backend_id: backend.id,

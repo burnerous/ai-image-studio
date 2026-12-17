@@ -3,7 +3,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { emptyBackendInventory, createDefaultRegistry } from '../../server/src/defaults.js';
-import { applySavedSettings, readConfirmedBackend } from '../src/App';
+import { applyGalleryReuse, applySavedSettings, readConfirmedBackend } from '../src/App';
 import { getHttpReadinessItems, GuideDrawer, shouldShowOnboardingCard } from '../src/components/Onboarding';
 import type { StudioClient } from '../src/lib/client';
 import type { StudioBootstrap, StudioHealth } from '../src/lib/contracts';
@@ -111,6 +111,25 @@ describe('backend controls', () => {
     data.active_backend.launch_url = 'https://user:pass@example.test/launch';
     expect(renderCreate(data)).not.toContain('打开启动页');
   });
+
+  it('distinguishes http_probe reachability pill from agent ready pill', () => {
+    const data = bootstrap();
+    const http = { id: 'http', name: 'HTTP', type: 'http_comfy', enabled: true, base_url: 'http://localhost:8188' } as const;
+    data.registry.backends.push(http);
+    data.registry.settings.active_backend_id = http.id;
+    const probed = renderCreate({
+      ...data,
+      active_backend: http,
+      backend_status: { status: 'ready', summary: 'ComfyUI 服务可达 · HTTP 200 · 12ms（未校验模型）', source: 'http_probe', updated_at: '2026-12-13T00:00:00.000Z' },
+    });
+    expect(probed).toMatch(/<span class="backend-pill" data-status="ready">服务可达<\/span>/);
+    const agentReady = renderCreate({
+      ...data,
+      active_backend: http,
+      backend_status: { status: 'ready', summary: '已就绪', source: 'agent', updated_at: '2026-12-13T00:00:00.000Z' },
+    });
+    expect(agentReady).toMatch(/<span class="backend-pill" data-status="ready">已就绪<\/span>/);
+  });
 });
 
 describe('host routing and capabilities', () => {
@@ -193,6 +212,8 @@ describe('onboarding and readiness guidance', () => {
     const html = renderCreate(data);
     expect(html).toContain('本身不自带免费显卡');
     expect(html).toContain('填入一条示例灵感试试');
+    expect(html).toContain('出图前请确认所选工作流及其模型已就绪');
+    expect(html).toContain('启用 HTTP 后端并探测连通性');
     expect(html).toContain('展开底模与工作流（进阶）');
     expect(html).not.toContain('底模引擎');
     expect(html).toContain('未配置本地角色 LoRA 目录，不影响正常输出提示词或直接生图');
@@ -226,6 +247,8 @@ describe('onboarding and readiness guidance', () => {
     });
     expect(colabHtml).toContain('一键创建目录');
     expect(colabHtml).toContain('去导入 Krea-2 预设包');
+    expect(colabHtml).toContain('待完成的基础设置');
+    expect(colabHtml).toContain('出图前还需确认所选工作流及其模型已就绪');
 
     if (colab.type === 'http_comfy') colab.base_url = 'https://demo-run.trycloudflare.com';
     data.registry.engines.push({ id: 'krea2_int8', name: 'Krea-2', family: 'krea2', core_models: {}, aspect_resolutions: { '1:1': [1024, 1024] } });
@@ -239,6 +262,12 @@ describe('onboarding and readiness guidance', () => {
       workflowId: 'starter_t2i',
     });
     expect(needSwitch.map(({ id }) => id)).toEqual(['colab_workflow', 'probe']);
+    const probeDetail = needSwitch.find(({ id }) => id === 'probe')?.detail ?? '';
+    expect(probeDetail).toContain('不含模型依赖校验');
+    expect(probeDetail).not.toContain('即可直接下单生图');
+    expect(renderCreate(data, {
+      health: { output_dir_available: true, local_loras_dir_available: false, k2_plugin_dir_available: false },
+    })).toContain('不含模型依赖校验');
 
     const ready = getHttpReadinessItems({
       backend: colab,
@@ -262,5 +291,32 @@ describe('onboarding and readiness guidance', () => {
     }));
     expect(galleryHtml).toContain('当前处于「提示词与配方模式」');
     expect(galleryHtml).toContain('去配置出图后端');
+  });
+
+  it('notifies with a combined warning when reusing a gallery item whose workflow was deleted', () => {
+    const data = freshBootstrap();
+    const setDraft = vi.fn();
+    const changeTab = vi.fn();
+    const notify = vi.fn();
+    const { recipe, notice } = applyGalleryReuse(
+      {
+        filename: 'missing.png',
+        path: 'D:/Outputs/missing.png',
+        mtimeMs: 1,
+        size: 100,
+        meta: { workflow_id: 'deleted_wf', style_id: 'style_french_watercolor', char: 'Unknown' },
+      },
+      data.registry,
+      [],
+      false,
+      { setDraft, changeTab, notify },
+    );
+    expect(recipe.workflowMissing).toBe(true);
+    expect(notice.isWarning).toBe(true);
+    expect(setDraft).toHaveBeenCalledOnce();
+    expect(changeTab).toHaveBeenCalledWith('create');
+    expect(notify).toHaveBeenCalledExactlyOnceWith(notice.message, true);
+    expect(notice.message).toContain('历史工作流未注册，无法恢复历史画风');
+    expect(notice.message).not.toContain('已载入作品配方');
   });
 });

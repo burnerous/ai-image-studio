@@ -5,7 +5,7 @@ import { createStudioClient, installPresetPack, listPresetPacks, readToolResult 
 import type { CharacterEntry, GalleryDetail, ThumbnailResult } from '../src/lib/contracts';
 import { hostActions, openExternalLink, openOriginalInSidePane, sendBackendAction, sendOrder, toFileUri } from '../src/lib/host';
 import { buildBackendAction, buildOrder, initialOrder, selectStyle } from '../src/lib/order';
-import { galleryToOrder, galleryToStyle } from '../src/lib/recipes';
+import { galleryToOrder, galleryToStyle, reuseNotice } from '../src/lib/recipes';
 import { fetchThumbnailBatches, ThumbnailQueue } from '../src/lib/thumbnails';
 import type { StudioClient } from '../src/lib/client';
 
@@ -207,7 +207,7 @@ describe('gallery recipes', () => {
   it('maps a legacy preset and Windows LoRA paths to a draft bound to the local library', () => {
     const result = galleryToOrder(gallery, withKreaPack(), [mainCharacter]);
     expect(result).toEqual({
-      workflowMissing: false, charactersPartial: false,
+      workflowMissing: false, styleMissing: false, styleStatus: 'none', charactersPartial: false,
       draft: {
         engineId: 'krea2_turbo', workflowId: 'krea2_graphic', styleId: null,
         aspect: '4:5', idea: '雨夜海报', count: 1, preGenAsk: false,
@@ -234,6 +234,29 @@ describe('gallery recipes', () => {
     });
   });
 
+  it.each(['preset', 'preset_title', 'both'] as const)('keeps an explicit missing workflow unbound with matching %s', (match) => {
+    const registry = withKreaPack();
+    const style_id = 'style_french_watercolor';
+    const replacement = registry.workflows.find(({ id }) => id === 'krea2_graphic')!;
+    const meta = {
+      engine_id: replacement.engine_id, style_id, workflow_id: 'removed-workflow',
+      ...(match !== 'preset_title' && { preset: replacement.id }),
+      ...(match !== 'preset' && { preset_title: replacement.name }),
+    };
+    const result = galleryToOrder({ ...gallery, meta }, registry, []);
+    expect(result).toMatchObject({
+      workflowMissing: true, styleMissing: true, styleStatus: 'workflow_missing',
+      draft: { workflowId: '', styleId: null },
+    });
+    expect(reuseNotice(result)).toEqual({
+      message: '历史工作流未注册，无法恢复历史画风。请选择工作流和画风。', isWarning: true,
+    });
+    expect(galleryToOrder({ ...gallery, meta: { ...meta, workflow_id: '' } }, registry, [])).toMatchObject({
+      workflowMissing: false, styleMissing: false, styleStatus: 'restored',
+      draft: { workflowId: replacement.id, styleId: style_id },
+    });
+  });
+
   it('restores a compatible style ID and flags an individually unresolved second character', () => {
     const registry = withKreaPack();
     const result = galleryToOrder({ ...gallery, meta: {
@@ -245,10 +268,59 @@ describe('gallery recipes', () => {
       ],
     } }, registry, [mainCharacter]);
     expect(result.draft.styleId).toBe('style_pioneer_poster');
+    expect(result.styleMissing).toBe(false);
+    expect(result.styleStatus).toBe('restored');
     expect(result.draft.characters).toEqual([{ name: '星灯旅人', lora_rel: mainCharacter.lora_rel, strength: 0.79 }]);
     expect(result.charactersPartial).toBe(true);
     const incompatible = galleryToOrder({ ...gallery, meta: { ...gallery.meta, style_id: 'style_art_nouveau' } }, registry, [mainCharacter]);
     expect(incompatible.draft.styleId).toBeNull();
+    expect(incompatible.styleMissing).toBe(true);
+    expect(incompatible.styleStatus).toBe('incompatible');
+  });
+
+  it('restores universal starter styles across advanced and custom workflows and reports missing vs legacy styles', () => {
+    const registry = withKreaPack();
+    registry.workflows.push({
+      id: 'custom_comfy', name: 'Custom Comfy', engine_id: 'universal_comfy', mode: 'comfy_api',
+      raw_api_json: { '8': { class_type: 'CLIPTextEncode', inputs: { text: 'ok' } } },
+      node_mapping: { prompt_node_id: '8', prompt_field: 'text' },
+    });
+    const starter = registry.styles.find(({ id }) => id === 'style_french_watercolor')!;
+
+    for (const [engineId, workflowId] of [
+      ['krea2_turbo', 'krea2_standard_api'],
+      ['universal_comfy', 'custom_comfy'],
+    ] as const) {
+      const selected = selectStyle({ ...initialOrder(registry), engineId, workflowId }, starter, registry);
+      const order = buildOrder(selected, registry, [])!;
+      expect(order.payload.studio_order_v1).toMatchObject({ engine_id: engineId, workflow_id: workflowId, style_id: starter.id });
+      const restored = galleryToOrder({
+        ...gallery,
+        meta: {
+          engine_id: order.payload.studio_order_v1.engine_id,
+          workflow_id: order.payload.studio_order_v1.workflow_id,
+          style_id: order.payload.studio_order_v1.style_id,
+          aspect: order.payload.studio_order_v1.aspect,
+        },
+      }, registry, []);
+      expect(restored).toMatchObject({
+        workflowMissing: false, styleMissing: false, styleStatus: 'restored', charactersPartial: false,
+        draft: { engineId, workflowId, styleId: starter.id, aspect: order.payload.studio_order_v1.aspect },
+      });
+      const reordered = buildOrder(restored.draft, registry, [])!;
+      expect(reordered.payload.studio_order_v1).toMatchObject({
+        engine_id: engineId, workflow_id: workflowId, style_id: starter.id, aspect: order.payload.studio_order_v1.aspect,
+      });
+    }
+
+    const deletedStyle = galleryToOrder({ ...gallery, meta: { ...gallery.meta, style_id: 'style_deleted' } }, registry, []);
+    expect(deletedStyle).toMatchObject({ workflowMissing: false, styleMissing: true, styleStatus: 'missing', draft: { styleId: null } });
+
+    const legacy = galleryToOrder({ ...gallery, meta: { preset: 'krea2_graphic', aspect: '4:5' } }, registry, []);
+    expect(legacy).toMatchObject({ workflowMissing: false, styleMissing: false, styleStatus: 'none', draft: { styleId: null } });
+
+    const deletedWorkflow = galleryToOrder({ ...gallery, meta: { workflow_id: 'deleted_wf', style_id: starter.id } }, registry, []);
+    expect(deletedWorkflow).toMatchObject({ workflowMissing: true, draft: { workflowId: '', styleId: null } });
   });
 
   it('flags a missing character in legacy LoRA stacks without flagging style LoRAs or name aliases', () => {
@@ -271,6 +343,23 @@ describe('gallery recipes', () => {
     expect(galleryToStyle({ ...gallery, meta: { ...gallery.meta, trigger_prefix: '' } }, registry).enable_trigger).toBe(false);
     expect(galleryToStyle({ ...gallery, meta: { preset: 'graphic' } }, registry).enable_trigger).toBe(true);
   });
+});
+
+describe('gallery reuse notice', () => {
+  it.each([
+    [false, 'restored', false, false, '已载入作品配方。', false],
+    [false, 'none', false, false, '已载入作品配方。', false],
+    [true, 'none', false, false, '历史工作流未注册，请选择工作流。', true],
+    [false, 'missing', false, false, '历史画风已删除或未注册，请在下单台重新选择画风。', true],
+    [false, 'incompatible', false, false, '历史画风与当前工作流不兼容，请在下单台重新选择画风。', true],
+    [false, 'restored', true, false, '部分角色未匹配，请在下单台补选。', true],
+    [false, 'none', false, true, '读取角色库失败，请检查角色选择。', true],
+    [true, 'workflow_missing', true, false, '历史工作流未注册，无法恢复历史画风。请选择工作流和画风。 部分角色未匹配，请在下单台补选。', true],
+    [true, 'missing', true, true, '历史工作流未注册，请选择工作流。 历史画风已删除或未注册，请在下单台重新选择画风。 读取角色库失败，请检查角色选择。', true],
+  ] as const)('formats reuse with workflowMissing=%s, styleStatus=%s, charactersPartial=%s, scanFailed=%s',
+    (workflowMissing, styleStatus, charactersPartial, scanFailed, message, isWarning) => {
+      expect(reuseNotice({ workflowMissing, styleStatus, charactersPartial }, scanFailed)).toEqual({ message, isWarning });
+    });
 });
 
 function thumbnail(path: string): Extract<ThumbnailResult, { ok: true }> {

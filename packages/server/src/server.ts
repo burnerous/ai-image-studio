@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/server';
 import type { CallToolResult, StandardSchemaWithJSON } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { inspectComfyApi, parseComfyApi } from './comfy.js';
+import { assertSafeComfySeeds, hasUnsafeComfySeeds, inspectComfyApi, parseComfyApi } from './comfy.js';
 import { emptyBackendInventory } from './defaults.js';
 import { StudioError } from './errors.js';
 import { listPresetPacks, mergePresetPack } from './presets-pack.js';
@@ -71,7 +71,7 @@ function bootstrapRegistry(registry: Registry, omitAllGraphs = false) {
   const workflows = registry.workflows.map((workflow) => {
     if (workflow.mode !== 'comfy_api') return workflow;
     const { raw_api_json, ...definition } = workflow;
-    if (!omitAllGraphs && !containsInlineImage(raw_api_json)) {
+    if (!omitAllGraphs && !containsInlineImage(raw_api_json) && !hasUnsafeComfySeeds(raw_api_json, workflow.node_mapping)) {
       return workflow;
     }
     omitted_workflow_ids.push(workflow.id);
@@ -382,6 +382,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     ({ style, overwrite }) => save((registry) => registry.styles, style, overwrite));
   tool('studio_delete_style', 'Processed the style deletion.', byId, ({ id }) => remove((registry) => registry.styles, id));
   tool('studio_save_workflow', 'Saved the Studio workflow.', z.object({ workflow: workflowSchema, overwrite: overwriteExisting }), ({ workflow, overwrite }) => {
+    if (workflow.mode === 'comfy_api') assertSafeComfySeeds(workflow.raw_api_json, undefined, undefined, workflow.node_mapping);
     checkWorkflowBudget(workflow);
     return save((registry) => registry.workflows, workflow, overwrite);
   });
@@ -390,8 +391,11 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     const { registry } = await store.initialize();
     const workflow = registry.workflows.find((entry) => entry.id === id);
     if (!workflow) throw new StudioError('unknown_workflow', `Unknown workflow ${id}`);
-    if (workflow.mode === 'comfy_api' && containsInlineImage(workflow.raw_api_json)) {
-      throw new StudioError('inline_image', 'Workflow contains inline images. Replace them with file references and re-import the workflow.');
+    if (workflow.mode === 'comfy_api') {
+      assertSafeComfySeeds(workflow.raw_api_json, undefined, undefined, workflow.node_mapping);
+      if (containsInlineImage(workflow.raw_api_json)) {
+        throw new StudioError('inline_image', 'Workflow contains inline images. Replace them with file references and re-import the workflow.');
+      }
     }
     checkWorkflowBudget(workflow);
     return { workflow };
@@ -410,7 +414,8 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     id: idSchema, name: nameSchema, engine_id: idSchema, node_mapping: nodeMappingSchema,
     raw_api_json: rawApiJson, mode: z.literal('comfy_api').optional(), overwrite: z.boolean().default(false),
   }), async ({ overwrite, ...workflow }) => {
-    const normalized = workflowSchema.parse({ ...workflow, mode: 'comfy_api', raw_api_json: parseComfyApi(workflow.raw_api_json) });
+    const raw_api_json = parseComfyApi(workflow.raw_api_json, workflow.node_mapping);
+    const normalized = workflowSchema.parse({ ...workflow, mode: 'comfy_api', raw_api_json });
     checkWorkflowBudget(normalized);
     return save((registry) => registry.workflows, normalized, overwrite, 'workflow_conflict');
   });

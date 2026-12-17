@@ -60,6 +60,10 @@ describe('AI Image Studio over MCP', () => {
       settings.k2_plugin_dir = temp();
     });
     fetchImpl.mockReset().mockRejectedValue(new Error('Unexpected test request'));
+    await startServer();
+  });
+
+  async function startServer() {
     server = await createStudioServer({
       dataDir: temp(), serverDir: join(temp(), 'dist'), assetsDir: join(temp(), 'assets'),
       appHtmlPath: join(temp(), 'dev.html'), fetchImpl,
@@ -68,7 +72,7 @@ describe('AI Image Studio over MCP', () => {
     client = new Client({ name: 'studio-test', version: '1.0.0' });
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-  });
+  }
 
   afterEach(async () => {
     await client?.close();
@@ -222,14 +226,33 @@ describe('AI Image Studio over MCP', () => {
     expect(await readStatuses()).toEqual({});
   });
 
+  const comfyStats = {
+    system: {
+      os: 'posix', comfyui_version: '0.3.26', python_version: '3.11.11',
+      pytorch_version: '2.6.0+cu124', ram_total: 16_000_000_000, ram_free: 8_000_000_000,
+    },
+    devices: [{ name: 'cuda:0 NVIDIA L4', type: 'cuda', index: 0, vram_total: 24_000_000_000, vram_free: 20_000_000_000 }],
+    secret: 'private response body',
+  };
+  const validComfyStats = JSON.stringify(comfyStats);
+  const comfyBackend = {
+    id: 'http-test', name: 'HTTP test', enabled: true, type: 'http_comfy', base_url: 'https://example.test/comfy/',
+  } as const;
+
+  function comfyStatsOfSize(bytes: number) {
+    const body = JSON.stringify({ ...comfyStats, padding: '显卡' });
+    return body.replace('显卡', '显卡' + 'a'.repeat(bytes - Buffer.byteLength(body)));
+  }
+
   it.each([
-    ['http_comfy', 200, 'ready', 'http://localhost:8188/system_stats'],
+    ['http_comfy', 200, 'ready', 'http://localhost:8188/comfy/path/system_stats'],
     ['cloud_api', 503, 'error', 'https://example.test/health?configured=1'],
     ['cloud_api', 302, 'error', 'https://example.test/health?configured=1'],
   ] as const)('manually probes %s with HTTP %s and records %s', async (type, http_status, status, target) => {
     const base_url = type === 'http_comfy' ? 'http://localhost:8188/comfy/path' : 'https://example.test/health?configured=1';
     await activateBackend({ id: 'http-test', name: 'HTTP test', type, base_url });
-    fetchImpl.mockResolvedValueOnce(new Response('private response body', { status: http_status, headers: { Location: 'https://example.test/redirect' } }));
+    const body = type === 'http_comfy' && http_status === 200 ? validComfyStats : 'private response body';
+    fetchImpl.mockResolvedValueOnce(new Response(body, { status: http_status, headers: { Location: 'https://example.test/redirect' } }));
     const result = (await call('studio_probe_backend')).structuredContent!;
     expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(new URL(target), expect.objectContaining({
       method: 'GET', redirect: 'manual', signal: expect.any(AbortSignal),
@@ -239,6 +262,96 @@ describe('AI Image Studio over MCP', () => {
     expect(result.summary).not.toContain('private response body');
     expect(await readStatuses()).toEqual({ 'http-test': { status, summary: result.summary, updated_at: result.updated_at, source: 'http_probe' } });
     expect((await call('studio_bootstrap')).structuredContent).toHaveProperty('backend_status', (await readStatuses())['http-test']);
+  });
+
+  it.each([
+    ['https://example.test', 'https://example.test/system_stats'],
+    ['https://example.test/', 'https://example.test/system_stats'],
+    ['https://example.test/comfy', 'https://example.test/comfy/system_stats'],
+    ['https://example.test/comfy/', 'https://example.test/comfy/system_stats'],
+    ['https://example.test/comfy/?token=1#frag', 'https://example.test/comfy/system_stats'],
+  ] as const)('preserves subpath prefix when probing http_comfy %s -> %s', async (base_url, expectedTarget) => {
+    const seen: string[] = [];
+    const result = await probeHttpBackend({
+      id: 'subpath', name: 'Subpath', enabled: true, type: 'http_comfy', base_url,
+    }, async (url) => {
+      seen.push(String(url));
+      return new Response(validComfyStats, { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    expect(seen).toEqual([expectedTarget]);
+    expect(result.status).toBe('ready');
+    expect(result.summary).not.toContain('private response body');
+  });
+
+  it.each([
+    ['HTML login page', '<html><body>login private-secret</body></html>', 'text/html'],
+    ['empty body', '', 'application/json'],
+    ['malformed JSON', '{broken private-secret', 'application/json'],
+    ['unrelated JSON', '{"ok":true,"secret":"private-secret"}', 'application/json'],
+    ['empty system_stats', '{"system":{},"devices":[]}', 'application/json'],
+    ['invalid devices array', '{"system":{"os":"posix","python_version":"3.11"},"devices":["not-an-object"]}', 'application/json'],
+  ] as const)('rejects http_comfy 200 response with %s and keeps body private', async (_label, body, contentType) => {
+    await activateBackend({ id: 'http-test', name: 'HTTP test', type: 'http_comfy', base_url: 'https://example.test/comfy/' });
+    fetchImpl.mockResolvedValueOnce(new Response(body, { status: 200, headers: { 'Content-Type': contentType } }));
+    const result = (await call('studio_probe_backend', { backendId: 'http-test' })).structuredContent!;
+    expect(result).toMatchObject({ backend_id: 'http-test', status: 'error', http_status: 200 });
+    expect(String(result.summary)).not.toContain('private-secret');
+    expect(JSON.stringify(await readStatuses())).not.toContain('private-secret');
+  });
+
+  it('times out when the http_comfy body delivers valid JSON but never ends', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(Buffer.from(validComfyStats)); },
+      pull() { return new Promise<void>(() => {}); },
+    });
+    const result = await probeHttpBackend(comfyBackend, async () => new Response(stream), 40);
+    expect(result).toMatchObject({ status: 'error', summary: '连接超时 (5s)' });
+  }, 1000);
+
+  it.each([
+    [65_536, 'ready', 'ComfyUI 服务可达'],
+    [65_537, 'error', '响应体积超出探测上限'],
+  ] as const)('probes a valid multibyte system_stats body of %i bytes as %s', async (bytes, status, summary) => {
+    const body = comfyStatsOfSize(bytes);
+    expect(Buffer.byteLength(body)).toBe(bytes);
+    expect(body.length).toBeLessThan(65_536);
+    const result = await probeHttpBackend(comfyBackend, async () => new Response(body));
+    expect(result).toMatchObject({ status, http_status: 200, summary: expect.stringContaining(summary) });
+    expect(result.summary).not.toContain(comfyStats.secret);
+  });
+
+  it('returns an oversized-body error promptly even if stream cancellation never completes', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(Buffer.from(comfyStatsOfSize(65_537))); },
+      cancel,
+    });
+    const started = performance.now();
+    const result = await probeHttpBackend(comfyBackend, async () => new Response(stream));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(result).toMatchObject({ status: 'error', http_status: 200, summary: expect.stringContaining('响应体积超出探测上限') });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(stream.locked).toBe(false);
+  }, 1000);
+
+  it.each([
+    ['no devices', { ...comfyStats, devices: [] }],
+    ['blank OS', { ...comfyStats, system: { ...comfyStats.system, os: ' ' } }],
+    ['blank versions', { ...comfyStats, system: { os: 'posix', comfyui_version: '', python_version: ' ' } }],
+    ['blank device name', { ...comfyStats, devices: [{ ...comfyStats.devices[0], name: '' }] }],
+    ['blank device type', { ...comfyStats, devices: [...comfyStats.devices, { ...comfyStats.devices[0], type: ' ' }] }],
+    ['missing VRAM', { ...comfyStats, devices: [{ ...comfyStats.devices[0], vram_total: undefined }] }],
+    ['non-numeric VRAM', { ...comfyStats, devices: [{ ...comfyStats.devices[0], vram_total: '0' }] }],
+    ['negative VRAM', { ...comfyStats, devices: [{ ...comfyStats.devices[0], vram_total: -1 }] }],
+  ])('rejects system_stats with %s', async (_label, stats) => {
+    const result = await probeHttpBackend(comfyBackend, async () => new Response(JSON.stringify(stats)));
+    expect(result).toMatchObject({ status: 'error', http_status: 200, summary: 'HTTP 200 · 响应非有效 ComfyUI system_stats' });
+  });
+
+  it('rejects system_stats with VRAM that parses as infinity', async () => {
+    const body = validComfyStats.replace(/"vram_total":\d+/, '"vram_total":1e309');
+    const result = await probeHttpBackend(comfyBackend, async () => new Response(body));
+    expect(result).toMatchObject({ status: 'error', http_status: 200, summary: 'HTTP 200 · 响应非有效 ComfyUI system_stats' });
   });
 
   it.each([
@@ -696,5 +809,292 @@ describe('AI Image Studio over MCP', () => {
     await call('studio_update_settings', { settings: { output_dir: filePath } });
     const rejected = await client.callTool({ name: 'studio_ensure_output_dir', arguments: {} });
     expect(rejected).toMatchObject({ isError: true, structuredContent: { error: { code: 'output_dir_not_directory' } } });
+  });
+
+  it('boots with legacy unsafe seeds, omits their graphs, blocks reads and allows deletion', async () => {
+    const path = join(temp(), 'studio_registry.json');
+    const registry = JSON.parse(await readFile(path, 'utf8'));
+    const node_mapping = { prompt_node_id: '8', prompt_field: 'text', seed_node_id: '12' };
+    const unsafe = 9007199254740992;
+    const workflows = [
+      { id: 'legacy-mapped', node_mapping, raw_api_json: { ...comfyGraph, '12': { class_type: 'KSampler', inputs: { seed: unsafe } } } },
+      {
+        id: 'legacy-unmapped', node_mapping,
+        raw_api_json: { ...comfyGraph, '98': { class_type: 'RandomNoise', inputs: { noise_seed: unsafe } } },
+      },
+      {
+        id: 'legacy-custom', node_mapping: { ...node_mapping, seed_field: 'rng' },
+        raw_api_json: { ...comfyGraph, '12': { class_type: 'CustomSampler', inputs: { rng: unsafe } } },
+      },
+    ].map((workflow) => ({ ...workflow, name: workflow.id, mode: 'comfy_api', engine_id: 'universal_comfy' }));
+
+    await client.close();
+    await server.close();
+    await writeFile(path, JSON.stringify({ ...registry, workflows: [...registry.workflows, ...workflows] }), 'utf8');
+    await startServer();
+
+    expect((await call('open_studio')).structuredContent).toMatchObject({
+      counts: { workflows: registry.workflows.length + workflows.length },
+    });
+    const boot = (await call('studio_bootstrap')).structuredContent;
+    expect(boot).toMatchObject({
+      omitted_workflow_ids: workflows.map(({ id }) => id),
+      registry: { workflows: expect.arrayContaining(workflows.map(({ raw_api_json, ...workflow }) => workflow)) },
+    });
+    for (const { id } of workflows) {
+      const result = await client.callTool({ name: 'studio_get_workflow', arguments: { id } });
+      expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+      expect((await call('studio_delete_workflow', { id })).structuredContent).toEqual({ id, deleted: true });
+    }
+    expect((await call('studio_bootstrap')).structuredContent).not.toHaveProperty('omitted_workflow_ids');
+  });
+
+  it.each([
+    ['9007199254740993', false],
+    ['9007199254740991', true],
+  ] as const)('validates linked PrimitiveInt seed %s on inspect, import and save', async (seed, safe) => {
+    const raw = JSON.stringify({
+      ...comfyGraph,
+      '12': { class_type: 'KSampler', inputs: { ...comfyGraph['12'].inputs, seed: ['99', 0] } },
+      '99': { class_type: 'PrimitiveInt', inputs: { value: '__SEED__' } },
+    }).replace('"__SEED__"', seed);
+    const workflow = {
+      id: 'linked-seed', name: 'Linked seed', engine_id: 'universal_comfy',
+      node_mapping: { prompt_node_id: '8', prompt_field: 'text' },
+    };
+    const graph = JSON.parse(raw);
+    const before = await readFile(join(temp(), 'studio_registry.json'), 'utf8');
+    const inspect = await client.callTool({ name: 'studio_inspect_comfy_api', arguments: { raw_api_json: raw } });
+    const imported = await client.callTool({
+      name: 'studio_import_comfy_api', arguments: { ...workflow, raw_api_json: raw },
+    });
+    const saved = await client.callTool({
+      name: 'studio_save_workflow',
+      arguments: { workflow: { ...workflow, id: 'saved-linked-seed', mode: 'comfy_api', raw_api_json: graph } },
+    });
+    if (safe) {
+      expect(inspect.structuredContent).toMatchObject({
+        nodes: expect.arrayContaining([expect.objectContaining({ id: '99', class_type: 'PrimitiveInt' })]),
+      });
+      expect(imported.isError).not.toBe(true);
+      expect(saved.isError).not.toBe(true);
+      for (const id of ['linked-seed', 'saved-linked-seed']) {
+        expect((await call('studio_get_workflow', { id })).structuredContent).toMatchObject({
+          workflow: { raw_api_json: graph },
+        });
+      }
+    } else {
+      for (const [result, reportedSeed] of [[inspect, seed], [imported, seed], [saved, '9007199254740992']] as const) {
+        expect(result).toMatchObject({ isError: true, structuredContent: { error: {
+          code: 'unsafe_seed_integer',
+          message: expect.stringMatching(new RegExp(`Node 12 .*seed.*99 .*value.*${reportedSeed}`)),
+        } } });
+      }
+      expect(await readFile(join(temp(), 'studio_registry.json'), 'utf8')).toBe(before);
+    }
+  });
+
+  it('checks custom mapped seed fields and preserves their exact raw tokens on import', async () => {
+    const workflow = {
+      id: 'custom-seed', name: 'Custom seed', engine_id: 'universal_comfy',
+      node_mapping: { prompt_node_id: '8', prompt_field: 'text', seed_node_id: '12', seed_field: 'rng' },
+    };
+    const raw = JSON.stringify({
+      ...comfyGraph, '12': { class_type: 'CustomSampler', inputs: { rng: '__SEED__' } },
+    });
+    const imported = await client.callTool({
+      name: 'studio_import_comfy_api',
+      arguments: { ...workflow, raw_api_json: raw.replace('"__SEED__"', '9007199254740991.1') },
+    });
+    expect(imported).toMatchObject({ isError: true, structuredContent: { error: {
+      code: 'unsafe_seed_integer', message: expect.stringMatching(/12 .*rng.*9007199254740991\.1/),
+    } } });
+    const saved = await client.callTool({
+      name: 'studio_save_workflow', arguments: {
+        workflow: { ...workflow, mode: 'comfy_api', raw_api_json: JSON.parse(raw.replace('"__SEED__"', '9007199254740992')) },
+      },
+    });
+    expect(saved).toMatchObject({ isError: true, structuredContent: { error: {
+      code: 'unsafe_seed_integer', message: expect.stringContaining('rng'),
+    } } });
+    await call('studio_import_comfy_api', { ...workflow, raw_api_json: raw.replace('"__SEED__"', '9007199254740991') });
+  });
+
+  it('preserves safe seeds (with BOM) and blocks unsafe large integer seeds for seed and noise_seed', async () => {
+    const makeRawGraph = (field: 'seed' | 'noise_seed', rawSeed: string, bom = false) => {
+      const classType = field === 'seed' ? 'KSampler' : 'RandomNoise';
+      const json = JSON.stringify({
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: 'blurry' } },
+        '8': { class_type: 'CLIPTextEncode', inputs: { text: 'portrait' } },
+        '12': { class_type: classType, inputs: { [field]: '__SEED__', positive: ['8', 0], negative: ['4', 0] } },
+        '16': { class_type: 'SaveImage', inputs: { images: ['12', 0], filename_prefix: 'studio' } },
+      }).replace('"__SEED__"', rawSeed);
+      return bom ? `\uFEFF${json}` : json;
+    };
+
+    const baseImport = {
+      engine_id: 'universal_comfy',
+      node_mapping: { prompt_node_id: '8', prompt_field: 'text', save_node_id: '16', seed_node_id: '12' },
+    };
+
+    for (const field of ['seed', 'noise_seed'] as const) {
+      for (const safeSeed of ['0', '9007199254740991'] as const) {
+        const id = `safe-${field}-${safeSeed}`;
+        const raw = makeRawGraph(field, safeSeed, safeSeed === '9007199254740991');
+        const inspect = (await call('studio_inspect_comfy_api', { raw_api_json: raw })).structuredContent as {
+          suggested_mapping: { seed_node_id?: string; seed_field?: string };
+        };
+        expect(inspect.suggested_mapping).toMatchObject({ seed_node_id: '12', seed_field: field });
+        await call('studio_import_comfy_api', {
+          ...baseImport, id, name: id, raw_api_json: raw,
+          node_mapping: { ...baseImport.node_mapping, seed_field: field },
+        });
+        const persistedText = await readFile(join(temp(), 'studio_registry.json'), 'utf8');
+        expect(persistedText).toContain(`"${field}": ${safeSeed}`);
+        const restarted = await new StudioStore(temp()).initialize();
+        const saved = restarted.registry.workflows.find((w) => w.id === id);
+        expect(saved?.mode).toBe('comfy_api');
+        if (saved?.mode === 'comfy_api') {
+          expect(String(saved.raw_api_json['12'].inputs[field])).toBe(safeSeed);
+        }
+        const fetched = (await call('studio_get_workflow', { id })).structuredContent as {
+          workflow: { raw_api_json: Record<string, { inputs: Record<string, unknown> }> };
+        };
+        expect(String(fetched.workflow.raw_api_json['12'].inputs[field])).toBe(safeSeed);
+      }
+    }
+
+    const beforeUnsafe = await readFile(join(temp(), 'studio_registry.json'), 'utf8');
+
+    for (const field of ['seed', 'noise_seed'] as const) {
+      for (const unsafeSeed of ['9007199254740992', '9007199254740993'] as const) {
+        for (const bom of [false, true]) {
+          const raw = makeRawGraph(field, unsafeSeed, bom);
+          const inspectErr = await client.callTool({ name: 'studio_inspect_comfy_api', arguments: { raw_api_json: raw } });
+          expect(inspectErr).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+          const inspectMsg = String((inspectErr.structuredContent as { error: { message: string } }).error.message);
+          expect(inspectMsg).toContain('12');
+          expect(inspectMsg).toContain(field);
+          expect(inspectMsg).toContain(unsafeSeed);
+
+          const importErr = await client.callTool({
+            name: 'studio_import_comfy_api',
+            arguments: {
+              ...baseImport, id: `unsafe-${field}-${unsafeSeed}`, name: 'Unsafe',
+              raw_api_json: raw, node_mapping: { ...baseImport.node_mapping, seed_field: field },
+            },
+          });
+          expect(importErr).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+          const importMsg = String((importErr.structuredContent as { error: { message: string } }).error.message);
+          expect(importMsg).toContain('12');
+          expect(importMsg).toContain(field);
+          expect(importMsg).toContain(unsafeSeed);
+        }
+      }
+
+      const objGraph = JSON.parse(makeRawGraph(field, '9007199254740992'));
+      const objInspectErr = await client.callTool({ name: 'studio_inspect_comfy_api', arguments: { raw_api_json: objGraph } });
+      expect(objInspectErr).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+
+      const objImportErr = await client.callTool({
+        name: 'studio_import_comfy_api',
+        arguments: {
+          ...baseImport, id: `unsafe-obj-${field}`, name: 'UnsafeObj',
+          raw_api_json: objGraph, node_mapping: { ...baseImport.node_mapping, seed_field: field },
+        },
+      });
+      expect(objImportErr).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+    }
+
+    expect(await readFile(join(temp(), 'studio_registry.json'), 'utf8')).toBe(beforeUnsafe);
+  });
+
+  it('rejects an unsafe unmapped noise seed on save even when the mapped seed is safe', async () => {
+    const path = join(temp(), 'studio_registry.json');
+    const before = await readFile(path, 'utf8');
+    const result = await client.callTool({
+      name: 'studio_save_workflow',
+      arguments: { workflow: {
+        id: 'unsafe-secondary-seed', name: 'Unsafe secondary seed', mode: 'comfy_api', engine_id: 'universal_comfy',
+        raw_api_json: { ...comfyGraph, '98': { class_type: 'RandomNoise', inputs: { noise_seed: 9007199254740992 } } },
+        node_mapping: { prompt_node_id: '8', prompt_field: 'text', seed_node_id: '12', seed_field: 'seed' },
+      } },
+    });
+    expect(result).toMatchObject({ isError: true, structuredContent: { error: {
+      code: 'unsafe_seed_integer', message: expect.stringMatching(/98 .*noise_seed.*9007199254740992/),
+    } } });
+    expect(await readFile(path, 'utf8')).toBe(before);
+  });
+
+  it('blocks multi-input switch seed bypasses and allows legitimate float weights', async () => {
+    const makeSwitchRaw = (seed: string) => JSON.stringify({
+      '4': { class_type: 'CLIPTextEncode', inputs: { text: 'blurry' } },
+      '8': { class_type: 'CLIPTextEncode', inputs: { text: 'portrait' } },
+      '12': { class_type: 'KSampler', inputs: { seed: ['90', 0], positive: ['8', 0], negative: ['4', 0] } },
+      '16': { class_type: 'SaveImage', inputs: { images: ['12', 0], filename_prefix: 'studio' } },
+      '90': { class_type: 'ComfySwitchNode', inputs: { switch: ['97', 0], on_true: ['99', 0], on_false: ['98', 0] } },
+      '97': { class_type: 'PrimitiveFloat', inputs: { value: 0.5 } },
+      '98': { class_type: 'PrimitiveInt', inputs: { value: 42 } },
+      '99': { class_type: 'PrimitiveInt', inputs: { value: '__SEED__' } },
+    }).replace('"__SEED__"', seed);
+
+    const mapping = { prompt_node_id: '8', prompt_field: 'text', save_node_id: '16' };
+
+    for (const raw of [makeSwitchRaw('9007199254740993'), makeSwitchRaw('9007199254740992')]) {
+      expect(await client.callTool({ name: 'studio_inspect_comfy_api', arguments: { raw_api_json: raw } }))
+        .toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+      expect(await client.callTool({
+        name: 'studio_import_comfy_api',
+        arguments: { id: 'switch-unsafe', name: 'SwitchUnsafe', engine_id: 'universal_comfy', node_mapping: mapping, raw_api_json: raw },
+      })).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+    }
+    expect(await client.callTool({
+      name: 'studio_save_workflow',
+      arguments: {
+        workflow: {
+          id: 'switch-save-unsafe', name: 'SwitchSaveUnsafe', mode: 'comfy_api', engine_id: 'universal_comfy',
+          node_mapping: { prompt_node_id: '8', prompt_field: 'text', save_node_id: '16' },
+          raw_api_json: JSON.parse(makeSwitchRaw('9007199254740992')),
+        },
+      },
+    })).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+
+    await call('studio_import_comfy_api', {
+      id: 'switch-safe', name: 'SwitchSafe', engine_id: 'universal_comfy',
+      node_mapping: mapping, raw_api_json: makeSwitchRaw('9007199254740991'),
+    });
+    expect((await call('studio_get_workflow', { id: 'switch-safe' })).structuredContent).toMatchObject({
+      workflow: { id: 'switch-safe', raw_api_json: { '99': { inputs: { value: 9007199254740991 } } } },
+    });
+
+    const floatWeightRaw = JSON.stringify({
+      '4': { class_type: 'CLIPTextEncode', inputs: { text: 'blurry' } },
+      '8': { class_type: 'CLIPTextEncode', inputs: { text: 'portrait' } },
+      '9': { class_type: 'CustomIntermediary', inputs: { input_seed: ['98', 0], weight: ['96', 0] } },
+      '12': { class_type: 'KSampler', inputs: { seed: ['9', 0], positive: ['8', 0], negative: ['4', 0] } },
+      '15': { class_type: 'SeedWeight', inputs: { seed_weight: '__W__' } },
+      '16': { class_type: 'SaveImage', inputs: { images: ['12', 0], filename_prefix: 'studio' } },
+      '96': { class_type: 'PrimitiveFloat', inputs: { value: 0.25 } },
+      '98': { class_type: 'PrimitiveInt', inputs: { value: 42 } },
+    }).replace('"__W__"', '1.0');
+    await call('studio_import_comfy_api', {
+      id: 'float-weight-safe', name: 'FloatWeightSafe', engine_id: 'universal_comfy',
+      node_mapping: mapping, raw_api_json: floatWeightRaw,
+    });
+    expect((await call('studio_get_workflow', { id: 'float-weight-safe' })).structuredContent).toMatchObject({
+      workflow: { id: 'float-weight-safe', raw_api_json: { '15': { inputs: { seed_weight: 1 } } } },
+    });
+
+    const fractionalRandomSeed = JSON.stringify({
+      '8': { class_type: 'CLIPTextEncode', inputs: { text: 'portrait' } },
+      '12': { class_type: 'CustomSeed', inputs: { random_seed: 1.25 } },
+      '16': { class_type: 'SaveImage', inputs: { images: ['12', 0], filename_prefix: 'studio' } },
+    });
+    expect(await client.callTool({ name: 'studio_inspect_comfy_api', arguments: { raw_api_json: fractionalRandomSeed } }))
+      .toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+    expect(await client.callTool({
+      name: 'studio_import_comfy_api',
+      arguments: { id: 'frac-random-seed', name: 'FracRandomSeed', engine_id: 'universal_comfy', node_mapping: mapping, raw_api_json: fractionalRandomSeed },
+    })).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
   });
 });

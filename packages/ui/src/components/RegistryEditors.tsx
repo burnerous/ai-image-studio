@@ -239,6 +239,8 @@ export function BackendFields({ value, change, locked, active }: EditorProps<Bac
       onChange={(event) => patch({ drive_models_root: event.target.value })} /></Field>}
     {(value.type === 'http_comfy' || value.type === 'cloud_api') && <Field label="服务地址"><input type="url"
       required={value.type === 'http_comfy'} maxLength={1024} value={value.base_url ?? ''}
+      placeholder={value.type === 'http_comfy' ? '填入 ComfyUI 服务根地址（保留 /comfy/ 等反代子路径）' : undefined}
+      title={value.type === 'http_comfy' ? 'ComfyUI 服务根目录，反代子路径（如 /comfy/）会被保留。' : undefined}
       onChange={(event) => changeUrl('base_url', event.currentTarget)} /></Field>}
     <Field label="启动页链接（可选）"><input type="url" maxLength={1024} value={value.launch_url ?? ''}
       placeholder="https://colab.research.google.com/drive/..."

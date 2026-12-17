@@ -6,12 +6,12 @@ import type { ManageSection } from './components/Onboarding';
 import { Dialog, ErrorNotice, Field, Tabs } from './components/ui';
 import { createStudioClient, errorText } from './lib/client';
 import type { StudioClient } from './lib/client';
-import type { CharacterEntry, GalleryDetail, Settings, StudioBootstrap, StudioHealth, Style } from './lib/contracts';
+import type { CharacterEntry, GalleryDetail, Settings, StudioBootstrap, StudioHealth, StudioRegistry, Style } from './lib/contracts';
 import { attachOrder, isUnsupportedAction, openExternalLink, openOriginalInSidePane, sendBackendAction, sendOrder, useStudioHost } from './lib/host';
 import type { SubmissionResult } from './lib/host';
 import { buildBackendAction, buildOrder, initialOrder } from './lib/order';
 import type { BackendAction, OrderDraft } from './lib/order';
-import { galleryToOrder, galleryToStyle } from './lib/recipes';
+import { galleryToOrder, galleryToStyle, reuseNotice } from './lib/recipes';
 import { ThumbnailQueue } from './lib/thumbnails';
 import { CreateTab } from './tabs/CreateTab';
 import { GalleryTab } from './tabs/GalleryTab';
@@ -29,6 +29,25 @@ type StudioHost = ReturnType<typeof useStudioHost>;
 interface StudioSnapshot {
   data: StudioBootstrap;
   inventoryStale: boolean;
+}
+
+export function applyGalleryReuse(
+  detail: GalleryDetail,
+  registry: StudioRegistry,
+  library: CharacterEntry[],
+  scanFailed: boolean,
+  actions: {
+    setDraft: (draft: OrderDraft) => void;
+    changeTab: (tab: Tab) => void;
+    notify: (message: string, warning?: boolean) => void;
+  },
+) {
+  const recipe = galleryToOrder(detail, registry, library);
+  actions.setDraft(recipe.draft);
+  actions.changeTab('create');
+  const notice = reuseNotice(recipe, scanFailed);
+  actions.notify(notice.message, notice.isWarning);
+  return { recipe, notice };
 }
 
 export function applySavedSettings(snapshot: StudioSnapshot, settings: Settings): StudioSnapshot {
@@ -306,14 +325,9 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
       scanFailed = true;
     }
     if (signal.aborted) return;
-    const recipe = galleryToOrder(detail, latest.current?.data.registry ?? data.registry, library);
-    setDraft(recipe.draft);
-    changeTab('create');
-    const missing = [
-      recipe.workflowMissing ? '历史工作流未注册，请选择工作流。' : '',
-      scanFailed ? '读取角色库失败，请检查角色选择。' : recipe.charactersPartial ? '部分角色未匹配，请在下单台补选。' : '',
-    ].filter(Boolean);
-    notify(missing.join(' ') || '已载入作品配方。', missing.length > 0);
+    applyGalleryReuse(detail, latest.current?.data.registry ?? data.registry, library, scanFailed, {
+      setDraft, changeTab, notify,
+    });
   }
 
   function saveStyle(detail: GalleryDetail) {

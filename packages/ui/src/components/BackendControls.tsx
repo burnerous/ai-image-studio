@@ -23,6 +23,7 @@ export function BackendControls({ backend, snapshot, global, backendChanging, re
   const [pending, setPending] = useState<'check' | 'stop' | 'open'>();
   const [confirmStop, setConfirmStop] = useState(false);
   const status = snapshot?.status ?? 'unknown';
+  const pillLabel = status === 'ready' && snapshot?.source === 'http_probe' ? '服务可达' : statusLabels[status];
   const placeholderUrl = backend.type === 'http_comfy'
     && Boolean(parseHttpUrl(backend.base_url)?.hostname.toLowerCase().endsWith('.invalid'));
   const fallbackSummary = placeholderUrl
@@ -59,7 +60,7 @@ export function BackendControls({ backend, snapshot, global, backendChanging, re
   return <section className="backend-bar" aria-label="后端状态与控制">
     <div className="backend-state">
       <div className="backend-snapshot" role="status">
-        <span className="backend-pill" data-status={status}>{statusLabels[status]}</span>
+        <span className="backend-pill" data-status={status}>{pillLabel}</span>
         <span className="backend-summary" title={summary}>{summary}</span>
         {snapshot?.burn_rate && <span className="backend-burn-rate" title={snapshot.burn_rate}>{snapshot.burn_rate}</span>}
         {timestamp && Number.isFinite(timestamp.getTime()) &&

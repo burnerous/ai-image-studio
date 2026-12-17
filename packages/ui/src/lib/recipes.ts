@@ -1,7 +1,9 @@
 import { objectOf } from './client';
 import type { CharacterEntry, GalleryDetail, Lora, StudioRegistry, Style } from './contracts';
-import { CHARACTER_STRENGTH, defaultAspect, initialOrder, resolveAspect } from './order';
+import { CHARACTER_STRENGTH, defaultAspect, initialOrder, isStyleCompatible, resolveAspect } from './order';
 import type { OrderDraft } from './order';
+
+export type RestoredStyleStatus = 'restored' | 'none' | 'missing' | 'incompatible' | 'workflow_missing';
 
 export const textField = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 export const labelField = (value: unknown) =>
@@ -40,23 +42,32 @@ function bindings(meta: GalleryDetail['meta'], registry: StudioRegistry) {
   const styleId = textField(meta?.style_id);
   const style = registry.styles.find(({ id }) => id === styleId);
   const eligible = registry.workflows.filter((workflow) => !engineId || workflow.engine_id === engineId);
-  const workflow = eligible.find((item) => item.id === id)
-    ?? eligible.find((item) => preset && (
-      normalize(item.id) === preset || (item.mode === 'template' && normalize(item.preset_key) === preset)
-    ))
-    ?? eligible.find((item) => title && normalize(item.name) === title)
-    ?? (id || preset || title ? undefined : eligible.find(({ id }) => id === style?.workflow_id) ?? eligible[0]);
+  const workflow = id
+    ? eligible.find((item) => item.id === id)
+    : eligible.find((item) => preset && (
+        normalize(item.id) === preset || (item.mode === 'template' && normalize(item.preset_key) === preset)
+      ))
+      ?? eligible.find((item) => title && normalize(item.name) === title)
+      ?? (preset || title ? undefined : eligible.find(({ id }) => id === style?.workflow_id) ?? eligible[0]);
+  const workflowMissing = Boolean((id || preset || title) && !workflow);
   const engine = registry.engines.find((item) => item.id === (workflow?.engine_id ?? engineId)) ?? registry.engines[0];
-  const compatibleStyle = style?.engine_id === engine?.id && style?.workflow_id === workflow?.id ? style : undefined;
+  const compatibleStyle = style && isStyleCompatible(style, engine?.id, workflow?.id) ? style : undefined;
+  const styleStatus: RestoredStyleStatus = !styleId
+    ? 'none'
+    : !style ? 'missing'
+    : workflowMissing ? 'workflow_missing'
+    : compatibleStyle ? 'restored' : 'incompatible';
   const recordedAspect = textField(meta?.aspect);
   const aspect = /^[1-9]\d*:[1-9]\d*$/.test(recordedAspect) ? recordedAspect : compatibleStyle?.default_aspect;
   return {
     workflowId: workflow?.id ?? '',
     engineId: engine?.id ?? '',
     styleId: compatibleStyle?.id ?? null,
+    styleStatus,
+    styleMissing: styleStatus !== 'none' && styleStatus !== 'restored',
     aspect: aspect ?? defaultAspect(workflow, engine?.aspect_resolutions),
     orderAspect: resolveAspect(aspect ?? '', workflow, engine?.aspect_resolutions),
-    workflowMissing: Boolean((id || preset || title) && !workflow),
+    workflowMissing,
     enableTrigger: typeof meta?.trigger_prefix === 'string'
       ? Boolean(textField(meta.trigger_prefix)) : Boolean(workflow?.mode === 'template' && workflow.enable_trigger),
   };
@@ -123,8 +134,28 @@ export function galleryToOrder(image: GalleryDetail, registry: StudioRegistry, l
   };
   return {
     draft, workflowMissing: binding.workflowMissing,
+    styleMissing: binding.styleMissing,
+    styleStatus: binding.styleStatus,
     charactersPartial: unresolved || selected.size > 2,
   };
+}
+
+export function reuseNotice(
+  recipe: Pick<ReturnType<typeof galleryToOrder>, 'workflowMissing' | 'styleStatus' | 'charactersPartial'>,
+  scanFailed = false,
+): { message: string; isWarning: boolean } {
+  const warnings = [
+    recipe.styleStatus === 'workflow_missing'
+      ? '历史工作流未注册，无法恢复历史画风。请选择工作流和画风。'
+      : recipe.workflowMissing ? '历史工作流未注册，请选择工作流。' : '',
+    recipe.styleStatus === 'missing'
+      ? '历史画风已删除或未注册，请在下单台重新选择画风。'
+      : recipe.styleStatus === 'incompatible'
+        ? '历史画风与当前工作流不兼容，请在下单台重新选择画风。'
+        : '',
+    scanFailed ? '读取角色库失败，请检查角色选择。' : recipe.charactersPartial ? '部分角色未匹配，请在下单台补选。' : '',
+  ].filter(Boolean);
+  return { message: warnings.join(' ') || '已载入作品配方。', isWarning: warnings.length > 0 };
 }
 
 export function galleryToStyle(image: GalleryDetail, registry: StudioRegistry): Style {
