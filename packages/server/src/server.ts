@@ -170,7 +170,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   const store = new StudioStore(options.dataDir ?? resolveDataDir());
   await store.initialize();
   const thumbnails = new ThumbnailService(store.dataDir);
-  const server = new McpServer({ name: 'ai-image-studio', version: '0.2.0' });
+  const server = new McpServer({ name: 'ai-image-studio', version: '0.2.1' });
   const serverDir = options.serverDir ?? dirname(fileURLToPath(import.meta.url));
   const pluginRoot = resolve(serverDir, '..', '..');
   const devBundleRoot = resolve(serverDir, '..', '..', '..', 'plugin-bundle');
