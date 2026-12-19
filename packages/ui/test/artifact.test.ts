@@ -30,6 +30,28 @@ describe('built Studio HTML', () => {
     expect(html).not.toMatch(/\b(?:localStorage|sessionStorage|IndexedDB|document\s*\.\s*cookie)\b/i);
   });
 
+  it('uses the Studio background for text on accent fills in dark hosts', async () => {
+    const html = await readFile(appHtmlPath, 'utf8');
+    const css = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(([, block]) => block).join('\n');
+    expect(css).not.toContain('--color-text-inverse');
+    const styles = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const inverse = [...styles.matchAll(/[{;]\s*--inverse\s*:\s*([^;}]*)/g)];
+    expect(inverse.map(([, value]) => value.replace(/\s+/g, ''))).toEqual(['var(--bg)']);
+
+    const rules = [...styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
+    for (const selector of ['.concept-num', '.button.primary']) {
+      const declarations = rules
+        .filter(([, selectors]) => selectors.split(',').some((part) => part.trim() === selector))
+        .flatMap(([, , body]) => body.replace(/\s+/g, '').split(';'));
+      const backgrounds = declarations.filter((decl) => /^background:/i.test(decl));
+      const colors = declarations.filter((decl) => /^color:/i.test(decl));
+      expect(backgrounds.length, selector).toBeGreaterThan(0);
+      expect(colors.length, selector).toBeGreaterThan(0);
+      for (const background of backgrounds) expect(background, selector).toBe('background:var(--accent)');
+      for (const color of colors) expect(color, selector).toMatch(/^color:var\(--(?:inverse|bg)\)$/);
+    }
+  });
+
   it('serves the identical built file through MCP with the MCP App resource MIME', async () => {
     const server = await createStudioServer({ dataDir: temp(), appHtmlPath });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
