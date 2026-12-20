@@ -24,6 +24,10 @@ export function isColabHttpBackend(backend: Backend): boolean {
   return backend.name.toLowerCase().includes('colab');
 }
 
+export function findKrea2Engine(registry: StudioRegistry) {
+  return registry.engines.find(({ id, family }) => family === 'krea2' || id === 'krea2_turbo' || id === 'krea2_int8');
+}
+
 export interface ReadinessItem {
   id: 'placeholder_url' | 'output_dir' | 'krea2_pack' | 'colab_workflow' | 'probe';
   title: string;
@@ -43,9 +47,10 @@ export function getHttpReadinessItems({
   const items: ReadinessItem[] = [];
   const placeholder = isPlaceholderHttpBackend(backend);
   const colab = isColabHttpBackend(backend);
-  const hasKrea2Engine = registry.engines.some(({ id }) => id === 'krea2_int8');
+  const krea2Engine = findKrea2Engine(registry);
+  const hasKrea2Engine = Boolean(krea2Engine);
   const krea2StarterWorkflow = registry.workflows.find(({ id }) => id === 'krea2_standard_api')
-    ?? registry.workflows.find(({ engine_id }) => engine_id === 'krea2_int8');
+    ?? (krea2Engine ? registry.workflows.find(({ engine_id }) => engine_id === krea2Engine.id) : undefined);
 
   if (placeholder) {
     items.push({
@@ -132,7 +137,7 @@ export function OnboardingCard({
 }
 
 export function BackendReadinessCard({
-  backend, items, creatingDir, probing, onCreateOutputDir, onOpenManage, onSelectKrea2Workflow, onProbe,
+  backend, items, creatingDir, probing, onCreateOutputDir, onOpenManage, onSelectKrea2Workflow, onProbe, onDismiss,
 }: {
   backend: Backend;
   items: ReadinessItem[];
@@ -142,12 +147,24 @@ export function BackendReadinessCard({
   onOpenManage: (section: ManageSection) => void;
   onSelectKrea2Workflow: () => void;
   onProbe: () => void;
+  onDismiss: () => void;
 }) {
   if (!items.length) return null;
   return <section className="readiness-card" aria-label="后端就绪检查清单">
     <div className="readiness-head">
-      <strong>「{backend.name}」待完成的基础设置（{items.length} 项）</strong>
-      <small>完成下方设置后，清单会自动收起。出图前还需确认所选工作流及其模型已就绪。</small>
+      <div className="readiness-title">
+        <strong>「{backend.name}」待完成的基础设置（{items.length} 项）</strong>
+        <small>完成下方设置后，清单会自动收起。出图前还需确认所选工作流及其模型已就绪。</small>
+      </div>
+      <button
+        type="button"
+        className="button icon-button text-button readiness-close"
+        aria-label="关闭待完成的基础设置提示"
+        title="关闭提示"
+        onClick={onDismiss}
+      >
+        <X size={16} aria-hidden="true" />
+      </button>
     </div>
     <ol className="readiness-list">
       {items.map((item) => <li key={item.id} className="readiness-item">

@@ -100,6 +100,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
   const [tab, setTab] = useState<Tab>('create');
   const [manageSection, setManageSection] = useState<ManageSection>('styles');
   const [guideOpen, setGuideOpen] = useState(false);
+  const [dismissedReadinessBackends, setDismissedReadinessBackends] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<StudioSnapshot>();
   const latest = useRef<StudioSnapshot | undefined>(undefined);
   const data = snapshot?.data;
@@ -341,6 +342,10 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
     await openOriginalInSidePane(host.app, path);
   }
 
+  const dismissReadiness = useCallback((backendId: string) => {
+    setDismissedReadinessBackends((current) => current.includes(backendId) ? current : [...current, backendId]);
+  }, []);
+
   function changeDraft(update: SetStateAction<OrderDraft>) {
     if (!data) return;
     const registry = data.registry;
@@ -365,7 +370,9 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
           setDraft={changeDraft} call={call} queue={queue} host={host.actions} saveSettings={saveSettings} onSubmit={submit} copy={copy}
           probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
           inventoryStale={snapshot.inventoryStale} backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
-          openManage={openManage} openGuide={() => setGuideOpen(true)} ensureOutputDir={ensureOutputDir} />}
+          openManage={openManage} openGuide={() => setGuideOpen(true)} ensureOutputDir={ensureOutputDir}
+          readinessDismissed={dismissedReadinessBackends.includes(snapshot.data.registry.settings.active_backend_id)}
+          onDismissReadiness={dismissReadiness} />}
         {data && tab === 'manage' && <ManageTab registry={data.registry} health={health} call={call} queue={queue}
           persist={persist} saveSettings={saveSettings} styleSeed={styleSeed} notify={notify} openExternal={openLaunchPage}
           section={manageSection} onSectionChange={setManageSection} ensureOutputDir={ensureOutputDir} />}

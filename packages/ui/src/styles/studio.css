@@ -161,8 +161,14 @@ legend { margin: 0 0 7px; padding: 0; font-weight: 650; font-size: .93rem; }
   display: grid; gap: 9px; margin-block-start: 10px; padding: 11px 12px;
   border: 1px solid var(--color-border-warning, var(--line)); border-radius: 8px; background: var(--warning-bg); color: var(--warning);
 }
-.readiness-head { display: grid; gap: 2px; }
+.readiness-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.readiness-title { display: grid; gap: 2px; min-inline-size: 0; }
 .readiness-head small { color: inherit; opacity: .88; }
+.readiness-close {
+  flex: none; min-block-size: 28px; inline-size: 28px; padding: 3px;
+  color: inherit; margin-block-start: -3px; margin-inline-end: -4px;
+}
+.readiness-close:hover:enabled { background: color-mix(in srgb, currentColor 12%, transparent); }
 .readiness-list { margin: 0; padding-inline-start: 18px; display: grid; gap: 8px; }
 .readiness-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
 .readiness-copy { display: grid; gap: 1px; flex: 1 1 220px; min-inline-size: 0; }

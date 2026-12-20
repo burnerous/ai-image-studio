@@ -2,7 +2,7 @@ import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, FolderPlus, Paper
 import { useCallback, useEffect, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { BackendControls } from '../components/BackendControls';
-import { BackendReadinessCard, getHttpReadinessItems, OnboardingCard, shouldShowOnboardingCard } from '../components/Onboarding';
+import { BackendReadinessCard, findKrea2Engine, getHttpReadinessItems, OnboardingCard, shouldShowOnboardingCard } from '../components/Onboarding';
 import type { ManageSection } from '../components/Onboarding';
 import { Empty, ErrorNotice, Field, SectionHeader, Thumb } from '../components/ui';
 import type { StudioClient } from '../lib/client';
@@ -24,6 +24,7 @@ export function CreateTab({
   data, health, draft, setDraft, call, queue, host, saveSettings, onSubmit, copy,
   inventoryStale, backendChanging, refreshing, retryBootstrap,
   probeBackend, openLaunchPage, onBackendAction, openManage, openGuide, ensureOutputDir,
+  readinessDismissed = false, onDismissReadiness,
 }: {
   data: StudioBootstrap; health?: StudioHealth; draft: OrderDraft; setDraft: Dispatch<SetStateAction<OrderDraft>>;
   call: StudioClient; queue: ThumbnailQueue; host: ReturnType<typeof hostActions>;
@@ -36,6 +37,8 @@ export function CreateTab({
   openManage?: (section: ManageSection) => void;
   openGuide?: () => void;
   ensureOutputDir?: () => Promise<boolean>;
+  readinessDismissed?: boolean;
+  onDismissReadiness?: (backendId: string) => void;
 }) {
   const { registry, inventory } = data;
   const backendId = registry.settings.active_backend_id;
@@ -116,9 +119,9 @@ export function CreateTab({
   }
 
   function selectKrea2StarterWorkflow() {
-    const krea2Engine = registry.engines.find(({ id }) => id === 'krea2_int8');
+    const krea2Engine = findKrea2Engine(registry);
     const krea2Workflow = registry.workflows.find(({ id }) => id === 'krea2_standard_api')
-      ?? registry.workflows.find(({ engine_id }) => engine_id === 'krea2_int8');
+      ?? (krea2Engine ? registry.workflows.find(({ engine_id }) => engine_id === krea2Engine.id) : undefined);
     if (!krea2Engine || !krea2Workflow) return;
     update({
       engineId: krea2Engine.id,
@@ -199,7 +202,7 @@ export function CreateTab({
       backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
       probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
       onOpenGuide={openGuide} />}
-    {backend && readinessItems.length > 0 && <BackendReadinessCard
+    {backend && readinessItems.length > 0 && !readinessDismissed && <BackendReadinessCard
       backend={backend}
       items={readinessItems}
       creatingDir={creatingDir}
@@ -208,6 +211,7 @@ export function CreateTab({
       onOpenManage={(section) => openManage?.(section)}
       onSelectKrea2Workflow={selectKrea2StarterWorkflow}
       onProbe={() => void handleChecklistProbe()}
+      onDismiss={() => onDismissReadiness?.(backend.id)}
     />}
     {inventoryStale && <div className="notice warning" role="status">
       后端同步状态待刷新。 <button className="button text-button" disabled={refreshing || backendChanging}

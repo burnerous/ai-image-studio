@@ -34,12 +34,14 @@ function renderCreate(data: StudioBootstrap, options: {
   host?: ReturnType<typeof hostActions>;
   draft?: ReturnType<typeof initialOrder>;
   health?: StudioHealth;
+  readinessDismissed?: boolean;
 } = {}) {
   return renderToStaticMarkup(createElement(CreateTab, {
     data, health: options.health, draft: options.draft ?? initialOrder(data.registry), setDraft: vi.fn(), call, queue: new ThumbnailQueue(call),
     host: options.host ?? hostActions({ message: {} }), saveSettings: vi.fn(), copy: vi.fn(), onSubmit: vi.fn(),
     inventoryStale: options.inventoryStale ?? false, backendChanging: false, refreshing: false, retryBootstrap: vi.fn(),
     probeBackend: vi.fn(), openLaunchPage: vi.fn(), onBackendAction: vi.fn(),
+    readinessDismissed: options.readinessDismissed,
   }));
 }
 
@@ -249,10 +251,18 @@ describe('onboarding and readiness guidance', () => {
     expect(colabHtml).toContain('去导入 Krea-2 预设包');
     expect(colabHtml).toContain('待完成的基础设置');
     expect(colabHtml).toContain('出图前还需确认所选工作流及其模型已就绪');
+    expect(colabHtml).toContain('aria-label="关闭待完成的基础设置提示"');
+
+    const dismissedHtml = renderCreate(data, {
+      health: { output_dir_available: false, local_loras_dir_available: false, k2_plugin_dir_available: false },
+      readinessDismissed: true,
+    });
+    expect(dismissedHtml).not.toContain('待完成的基础设置');
+    expect(dismissedHtml).not.toContain('输出目录不可用');
 
     if (colab.type === 'http_comfy') colab.base_url = 'https://demo-run.trycloudflare.com';
-    data.registry.engines.push({ id: 'krea2_int8', name: 'Krea-2', family: 'krea2', core_models: {}, aspect_resolutions: { '1:1': [1024, 1024] } });
-    data.registry.workflows.push({ id: 'krea2_standard_api', name: 'Krea 2 Turbo 标准 API（无 LoRA）', engine_id: 'krea2_int8', mode: 'template', preset_key: 'raw' });
+    data.registry.engines.push({ id: 'krea2_turbo', name: 'Krea 2 Turbo (INT8)', family: 'krea2', core_models: {}, aspect_resolutions: { '1:1': [1024, 1024] } });
+    data.registry.workflows.push({ id: 'krea2_standard_api', name: 'Krea 2 Turbo 标准 API（无 LoRA）', engine_id: 'krea2_turbo', mode: 'template', preset_key: 'raw' });
 
     const needSwitch = getHttpReadinessItems({
       backend: colab,
