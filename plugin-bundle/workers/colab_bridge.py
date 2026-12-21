@@ -13,15 +13,46 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+ASSIGN_BACKOFFS = (5, 10, 20)
+
 
 class Failure(Exception):
-    def __init__(self, code, status=0, consent_url=None, xsrf_token=None):
+    def __init__(self, code, status=0, consent_url=None, xsrf_token=None, detail=None):
         self.result = dict(ok=False, code=code, status=status)
         if consent_url:
             self.result['consent_url'] = consent_url
         if xsrf_token:
             self.result['xsrf_token'] = xsrf_token
+        if isinstance(detail, str) and detail.strip():
+            self.result['detail'] = detail.strip()
         self.status = status
+
+
+def error_detail(data, text):
+    candidate = ''
+    if isinstance(data, dict):
+        if isinstance(data.get('outcome'), str) and data['outcome'].strip():
+            candidate = data['outcome']
+        else:
+            err = data.get('error')
+            if isinstance(err, str) and err.strip():
+                candidate = err
+            elif isinstance(err, dict):
+                parts = [str(err[k]).strip() for k in ('reason', 'status', 'message') if isinstance(err.get(k), (str, int)) and str(err[k]).strip()]
+                candidate = ': '.join(parts)
+            elif isinstance(data.get('message'), str) and data['message'].strip():
+                candidate = data['message']
+    if not candidate and isinstance(text, str) and text.strip():
+        title = re.search(r'<title[^>]*>(.*?)</title>', text, re.I | re.S)
+        candidate = title.group(1) if title else re.sub(r'<[^>]+>', ' ', text)
+    if not candidate:
+        return None
+    candidate = re.sub(r'\s+', ' ', candidate).strip()
+    candidate = re.sub(r'bearer\s+[^\s"\',;]+', '[redacted]', candidate, flags=re.I)
+    candidate = re.sub(r'(?i)\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf|token|key|code_verifier|code|state)\b["\'\s+]*[:=][\s+]*(?:"[^"]*"|\'[^\']*\'|[^\s"\',;}]+)', '[redacted]', candidate)
+    candidate = re.sub(r'https?://([^\s?#]+)\?[^\s#]*', r'https://\1', candidate)
+    candidate = re.sub(r'[^\s"\'<>@]+@[^\s"\'<>@]+', '[redacted]', candidate)
+    return candidate[:160].strip() or None
 
 
 def consent_url(data):
@@ -41,9 +72,9 @@ def consent_url(data):
             return found
 
 
-def request(session, url, drive=False, **kwargs):
+def request(session, url, drive=False, timeout=30, **kwargs):
     try:
-        response = session.request(url=url, timeout=30, allow_redirects=False, **kwargs)
+        response = session.request(url=url, timeout=timeout, allow_redirects=False, **kwargs)
     except Exception:
         raise Failure('CONNECTION_FAILED') from None
     status = response.status_code
@@ -59,11 +90,11 @@ def request(session, url, drive=False, **kwargs):
         if uri or re.search(r'CONSENT_REQUIRED', text, re.I):
             raise Failure('CONSENT_REQUIRED', status, uri)
     if not 200 <= status < 300:
-        raise Failure('REQUEST_FAILED', status)
+        raise Failure('REQUEST_FAILED', status, detail=error_detail(data, text))
     if not isinstance(data, dict):
         raise Failure('INVALID_RESPONSE', status)
     if data.get('error') or (not drive and data.get('success') is False):
-        raise Failure('REQUEST_FAILED', status)
+        raise Failure('REQUEST_FAILED', status, detail=error_detail(data, text))
     return data
 
 
@@ -89,7 +120,7 @@ class ControlPlane:
         self.headers = {'Accept': 'application/json', 'Authorization': f'Bearer {access_token}',
                         'X-Colab-Client-Agent': 'ai-image-studio'}
 
-    def call(self, route, params=None, initial=None, multipart=False):
+    def call(self, route, params=None, initial=None, multipart=False, timeout=30):
         headers = self.headers.copy()
         body = {}
         if initial is not None:
@@ -98,7 +129,7 @@ class ControlPlane:
             headers['X-Goog-Colab-Token'] = initial['token']
             body = {'files': {'file_id': (None, 'empty.ipynb')}} if multipart else {'json': {}}
         return request(self.session, 'https://colab.research.google.com/tun/m/' + route,
-                       drive=route.startswith('credentials-propagation/'), headers=headers,
+                       drive=route.startswith('credentials-propagation/'), headers=headers, timeout=timeout,
                        method='POST' if body else 'GET', params={'authuser': '0', **(params or {})}, **body)
 
     def unassign(self, endpoint):
@@ -124,7 +155,19 @@ class ControlPlane:
         if not initial.get('token'):
             raise Failure('MISSING_XSRF')
         try:
-            return assignment(self.call('assign', params, initial))
+            for attempt in range(len(ASSIGN_BACKOFFS) + 1):
+                try:
+                    return assignment(self.call('assign', params, initial, timeout=90))
+                except Failure as error:
+                    retryable = error.result.get('code') == 'CONNECTION_FAILED' or error.status in (408, 502, 503, 504)
+                    if not retryable or attempt == len(ASSIGN_BACKOFFS):
+                        raise
+                    delay = ASSIGN_BACKOFFS[attempt]
+                    if delay:
+                        time.sleep(delay)
+                    initial = self.call('assign', params)
+                    if initial.get('endpoint'):
+                        return assignment(initial)
         except Exception as error:
             if isinstance(error, Failure) and 400 <= error.status < 500 and error.status != 408:
                 raise

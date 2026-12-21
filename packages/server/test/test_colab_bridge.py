@@ -110,22 +110,50 @@ class BridgeTest(unittest.TestCase):
             result = self.invoke('assign', dict(access_token='access', accelerator=accelerator, high_mem=True))
             self.assertEqual(result['data']['endpoint'], 'vm')
             first, post = [call.kwargs for call in self.request.call_args_list[-2:]]
+            self.assertEqual((first['timeout'], post['timeout']), (30, 90))
             self.assertEqual(first['params'], post['params'])
             self.assertEqual(len(post['params']['nbh']), 44)
             self.assertEqual(post['params'].get('shape'), None if accelerator == 'L4' else 'hm')
             self.assertEqual(post['params']['variant'], 'DEFAULT' if accelerator == 'NONE' else 'GPU')
             self.assertEqual(post['headers']['X-Goog-Colab-Token'], 'xsrf')
             self.assertEqual(post['json'], {})
+        self.request.reset_mock()
         self.request.side_effect = [response({'token': 'xsrf'}), response({}, 412)]
         self.assertEqual(self.invoke('assign', dict(access_token='access', accelerator='T4')),
                          dict(ok=False, code='TOO_MANY_ACTIVE_RUNTIMES', status=412))
+        self.assertEqual(self.request.call_count, 2)
 
-    def test_ambiguous_post_releases_only_original_assignment(self):
-        self.request.side_effect = [response({'token': 'xsrf'}), TimeoutError(), response({'endpoint': 'late'}),
-                                    response({'token': 'second'}), response({}, 404)]
+    def test_request_failed_includes_status_and_redacted_detail(self):
+        html = '<!DOCTYPE html><html><title>Error 503 (Service Unavailable)!!1</title><body>down</body></html>'
+        self.request.return_value = SimpleNamespace(status_code=503, text=html)
+        self.assertEqual(self.invoke('usage', {'access_token': 'access'}),
+                         dict(ok=False, code='REQUEST_FAILED', status=503, detail='Error 503 (Service Unavailable)!!1'))
+        self.request.return_value = response({'error': {'reason': 'BAD_REQUEST', 'message': 'denied for test@example.org token=secret123'}}, 400)
+        result = self.invoke('usage', {'access_token': 'access'})
+        self.assertEqual(result['code'], 'REQUEST_FAILED')
+        self.assertEqual(result['status'], 400)
+        self.assertIn('BAD_REQUEST', result['detail'])
+        self.assertNotRegex(result['detail'], r'test@example\.org|secret123')
+
+    @patch.object(bridge, 'ASSIGN_BACKOFFS', (0, 0, 0))
+    def test_assign_retries_with_fresh_token_and_adopts_late_endpoint(self):
+        self.request.side_effect = [response({'token': 'first'}), TimeoutError(), response({'token': 'second'}),
+                                    response({}, 503), response({'endpoint': 'late', 'accelerator': 'A100'})]
+        result = self.invoke('assign', dict(access_token='access', accelerator='A100'))
+        self.assertEqual(result['data'], {'endpoint': 'late', 'accelerator': 'A100'})
+        calls = [call.kwargs for call in self.request.call_args_list]
+        self.assertEqual([call['method'] for call in calls], ['GET', 'POST', 'GET', 'POST', 'GET'])
+        self.assertEqual([call['headers']['X-Goog-Colab-Token'] for call in calls[1::2]], ['first', 'second'])
+        self.assertEqual(len({call['params']['nbh'] for call in calls}), 1)
+
+    @patch.object(bridge, 'ASSIGN_BACKOFFS', (0, 0, 0))
+    def test_exhausted_retries_release_only_original_assignment(self):
+        self.request.side_effect = [response({'token': 'xsrf'}), TimeoutError()] * 4 + [
+            response({'endpoint': 'late'}), response({'token': 'second'}), response({}, 404)]
         self.assertEqual(self.invoke('assign', dict(access_token='access', accelerator='T4'))['code'], 'CONNECTION_FAILED')
         calls = [call.kwargs for call in self.request.call_args_list]
-        self.assertEqual(len({call['params']['nbh'] for call in calls[:3]}), 1)
+        self.assertEqual(len(calls), 11)
+        self.assertEqual(len({call['params']['nbh'] for call in calls[:9]}), 1)
         self.assertTrue(calls[-1]['url'].endswith('/unassign/late'))
         self.assertEqual(calls[-1]['method'], 'POST')
 

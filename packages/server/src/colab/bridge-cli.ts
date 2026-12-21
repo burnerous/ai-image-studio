@@ -98,8 +98,9 @@ export function createUvColabBridge({ executable = 'uv', scriptPath }: { executa
       try { response = JSON.parse(output); } catch { throw new ColabError('BRIDGE_FAILED'); }
       if (response?.ok !== true) {
         const xsrfToken = typeof response?.xsrf_token === 'string' ? response.xsrf_token : undefined;
+        const detail = typeof response?.detail === 'string' ? response.detail : undefined;
         if (xsrfToken) protect(xsrfToken);
-        throw new ColabError(response?.code || 'BRIDGE_FAILED', response?.status || 0, response?.consent_url, xsrfToken);
+        throw new ColabError(response?.code || 'BRIDGE_FAILED', response?.status || 0, response?.consent_url, xsrfToken, detail);
       }
       registerTokens(response.data);
       available = warmed = true;

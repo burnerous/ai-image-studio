@@ -300,7 +300,7 @@ it('refreshes once and forwards the backend proxy to control commands', async ()
   await api.unassign('vm');
   expect(run.mock.calls).toEqual([
     ['refresh-token', { refresh_token: account.refresh_token, scopes: account.scopes }, options],
-    ['assign', { access_token: 'rotated', accelerator: 'L4', high_mem: true }, options],
+    ['assign', { access_token: 'rotated', accelerator: 'L4', high_mem: true }, { ...options, timeoutMs: 240000 }],
     ['unassign', { access_token: 'rotated', endpoint: 'vm' }, options],
   ]);
 });
@@ -317,6 +317,17 @@ it('resolves the worker and fails closed before sending input to an unavailable 
   expect((await bridge.checkUv()).available).toBe(false);
   await expect(managerFor(bridge, mockStore()).beginLogin()).rejects.toThrow('UV_REQUIRED');
   expect(bridge.warmed).toBe(false);
+});
+
+it('retries a transient kernel POST but sends DELETE only once', async () => {
+  const mock = await peer();
+  const fetcher = vi.fn(fetch).mockResolvedValueOnce(new Response('{}', { status: 503 }));
+  const api = new ColabProtocol(mockStore(), email, mock.bridge, undefined, fetcher);
+  const session = await api.attach({ endpoint: 'existing', runtimeProxyInfo: { url: mock.base, token: 'proxy-private' } });
+  expect(mock.info.kernel).toBe('{"name":"python3"}');
+  fetcher.mockResolvedValueOnce(new Response('{}', { status: 503 }));
+  await session.destroy();
+  expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'POST', 'DELETE']);
 });
 
 it('rejects proxy query parameters before kernel creation', async () => {
@@ -356,6 +367,40 @@ it('refuses mismatched active GPUs and quota failures without retrying other acc
   expect((await manager.start()).actionable_error).toMatchObject({ code: 'TOO_MANY_ACTIVE_RUNTIMES', retry_with_gpus: expect.arrayContaining(['T4']) });
   expect(calls).toHaveLength(3);
   expect((await manager.state()).active_account).toBe(email);
+});
+
+it('reports HTTP status and redacted detail for REQUEST_FAILED assign errors', async () => {
+  const cases = [
+    {
+      status: 503,
+      detail: 'Error 503 (Service Unavailable)!!1',
+      log: 'assigning: REQUEST_FAILED (HTTP 503) — Error 503 (Service Unavailable)!!1',
+      message: /暂时无法分配 L4（HTTP 503）/,
+    },
+    {
+      status: 400,
+      detail: `unsupported for ${account.access_token}`,
+      log: 'assigning: REQUEST_FAILED (HTTP 400) — unsupported for [redacted]',
+      message: /拒绝了 L4 请求（HTTP 400）：unsupported for \[redacted\]/,
+    },
+    {
+      status: 429,
+      detail: 'rate limit',
+      log: 'assigning: REQUEST_FAILED (HTTP 429) — rate limit',
+      message: /请求过于频繁（HTTP 429）/,
+    },
+  ];
+  for (const item of cases) {
+    const manager = managerFor(mockBridge(async command => {
+      if (command === 'list-assignments') return { assignments: [] };
+      throw new ColabError('REQUEST_FAILED', item.status, undefined, undefined, item.detail);
+    }), await seeded());
+    const state = await manager.start();
+    expect(state.logs).toContain(item.log);
+    expect(state.actionable_error?.code).toBe('REQUEST_FAILED');
+    expect(state.actionable_error?.message).toMatch(item.message);
+    expect(JSON.stringify(state)).not.toContain(account.access_token);
+  }
 });
 
 it('checks expiry even after a failed queue poll and attempts independent VM release after cleanup', () => {

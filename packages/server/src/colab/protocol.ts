@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { ColabBridge } from './bridge-cli.js';
 import { z } from 'zod';
 import type { Backend } from '../schema.js';
@@ -11,7 +12,7 @@ const assignment = z.object({ endpoint: z.string().regex(/^[\w.-]+$/), accelerat
   runtimeProxyInfo: z.object({ url: z.string(), token: z.string().min(1) }).optional() });
 export type Assignment = z.infer<typeof assignment>;
 export class ColabError extends Error {
-  constructor(readonly code: string, readonly status = 0, consent?: string, xsrfToken?: string) {
+  constructor(readonly code: string, readonly status = 0, consent?: string, xsrfToken?: string, readonly detail?: string) {
     super(code);
     if (xsrfToken) protect(xsrfToken);
     Object.defineProperty(this, 'consent_url', { value: consent, enumerable: false });
@@ -44,7 +45,14 @@ export async function requestJson(fetcher: typeof fetch, url: string, options: R
   let data: Record<string, unknown>;
   try { data = z.record(z.string(), z.unknown()).parse(JSON.parse(text || '{}')); }
   catch { throw new ColabError('INVALID_RESPONSE', response.status); }
-  if (!response.ok || data.error || data.success === false) throw new ColabError('REQUEST_FAILED', response.status);
+  if (!response.ok || data.error || data.success === false) {
+    const err = data.error;
+    const rawDetail = typeof err === 'string' ? err
+      : typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : typeof data.message === 'string' ? data.message : undefined;
+    throw new ColabError('REQUEST_FAILED', response.status, undefined, undefined, rawDetail?.trim().slice(0, 160) || undefined);
+  }
   return data;
 }
 
@@ -66,8 +74,9 @@ export class ColabProtocol {
     });
     return tokens.access_token;
   }
-  private async call<T>(command: string, params: Record<string, unknown> = {}) {
-    return this.bridge.run<T>(command, { access_token: await this.access(), ...params }, { proxyUrl: this.proxyUrl, signal: this.signal });
+  private async call<T>(command: string, params: Record<string, unknown> = {}, timeoutMs?: number) {
+    return this.bridge.run<T>(command, { access_token: await this.access(), ...params },
+      { proxyUrl: this.proxyUrl, signal: this.signal, ...(timeoutMs !== undefined && { timeoutMs }) });
   }
   async list() {
     const data = await this.call<{ assignments: unknown }>('list-assignments');
@@ -77,7 +86,7 @@ export class ColabProtocol {
   }
   usage() { return this.call<{ balance: number; rate: number }>('usage'); }
   async assign(config: DirectBackend) {
-    return assignment.parse(await this.call('assign', { accelerator: config.accelerator, high_mem: config.high_mem }));
+    return assignment.parse(await this.call('assign', { accelerator: config.accelerator, high_mem: config.high_mem }, 240_000));
   }
   async unassign(endpoint: string) { await this.call('unassign', { endpoint }); }
   async drive(endpoint: string, propagate = false, xsrfToken?: string) {
@@ -94,9 +103,20 @@ export class ColabProtocol {
     if (url.origin === 'https://colab.research.google.com') url.searchParams.set('authuser', '0');
     else url.searchParams.delete('authuser');
     const headers = authHeaders(info.token);
-    const timeout = AbortSignal.timeout(30000);
-    const kernel = await requestJson(this.fetcher, url.href, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-      body: '{"name":"python3"}', signal: signal ? AbortSignal.any([signal, timeout]) : timeout }, proxy);
+    const backoffs = [500, 1500];
+    let kernel;
+    for (let attempt = 0; ; attempt++) {
+      const timeout = AbortSignal.timeout(30000);
+      try {
+        kernel = await requestJson(this.fetcher, url.href, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+          body: '{"name":"python3"}', signal: signal ? AbortSignal.any([signal, timeout]) : timeout }, proxy);
+        break;
+      } catch (error) {
+        if (attempt >= backoffs.length || !(error instanceof ColabError) ||
+          (error.code !== 'CONNECTION_FAILED' && ![408, 502, 503, 504].includes(error.status))) throw error;
+        await sleep(backoffs[attempt], undefined, { signal });
+      }
+    }
     if (typeof kernel.id !== 'string' || !/^[\w-]+$/.test(kernel.id)) throw new ColabError('INVALID_KERNEL');
     url.pathname += `/${kernel.id}`;
     const kernelUrl = url.href;

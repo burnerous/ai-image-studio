@@ -15,6 +15,27 @@ export function bridgeMessage(code: string) {
   if (code === 'BRIDGE_MISSING') return '缺少 workers/colab_bridge.py，请重新安装完整的 Studio 插件。';
 }
 
+function formatColabError(code: string, status: number, detail: string, accelerator: DirectBackend['accelerator'], lastCellError?: string) {
+  const bridged = bridgeMessage(code);
+  if (bridged) return bridged;
+  if (code === 'GPU_MISMATCH') return 'Existing runtime does not match the requested GPU. Choose explicitly.';
+  if (code === 'CELL_FAILED' && lastCellError) return `Colab cell failed: ${redactSecrets(lastCellError).slice(0, 180)}`;
+  if (code === 'STOP_FIRST') return '请先停止当前 Colab 实例，再切换账号或运行设置。';
+  if (code === 'TOO_MANY_ACTIVE_RUNTIMES') return 'Stop another runtime or select a different account.';
+  if (code === 'REQUEST_FAILED') {
+    const gpu = accelerator === 'NONE' ? 'CPU' : accelerator;
+    if (status === 502 || status === 503 || status === 504) {
+      const suffix = detail && !/\bError 50[234]\b/i.test(detail) ? `（${detail}）` : '';
+      return `Colab 暂时无法分配 ${gpu}（HTTP ${status}）${suffix}：当前算力池可能无空闲卡，或新账号需先在浏览器打开 colab.research.google.com 确认条款。请稍后重试或换用其他 GPU。`;
+    }
+    if (status === 400) return `Colab 拒绝了 ${gpu} 请求（HTTP 400）${detail ? `：${detail}` : '：当前账号可能无该型号配额，请换用其他 GPU 重试。'}`;
+    if (status === 401 || status === 403) return `Colab 拒绝访问（HTTP ${status}）${detail ? `：${detail}` : '：请检查账号授权、代理出口或重新登录 Google。'}`;
+    if (status === 429) return 'Colab 请求过于频繁（HTTP 429），请稍等片刻后重试。';
+    return `Colab 请求失败${status ? `（HTTP ${status}）` : ''}${detail ? `：${detail}` : '。'}`;
+  }
+  return `Colab: ${code.replaceAll('_', ' ').toLowerCase()}.`;
+}
+
 export type { DirectBackend } from './protocol.js';
 export type ColabPhase = 'idle' | 'authorizing' | 'assigning' | 'attaching' | 'bootstrapping' | 'needs_drive_consent' | 'ready' | 'stopping' | 'error';
 export type DriveMode = 'retry_drive' | 'fallback_rclone' | 'fallback_hf';
@@ -141,13 +162,11 @@ export class ColabRuntimeManager extends ColabLogin {
           await this.phase(runtime, 'needs_drive_consent');
         } else {
           const code = error instanceof ColabError ? error.code : 'COLAB_FAILED';
-          this.log(runtime, `${runtime.phase}: ${code}`);
+          const status = error instanceof ColabError && error.status ? error.status : 0;
+          const detail = error instanceof ColabError && error.detail ? redactSecrets(error.detail).trim().slice(0, 160) : '';
+          this.log(runtime, `${runtime.phase}: ${code}${status ? ` (HTTP ${status})` : ''}${detail ? ` — ${detail}` : ''}`);
           const accounts = Object.keys((await this.secrets.read()).accounts).filter(email => email !== runtime.api?.email);
-          runtime.error = { code, message: bridgeMessage(code) ?? (code === 'GPU_MISMATCH' ? 'Existing runtime does not match the requested GPU. Choose explicitly.' :
-            code === 'CELL_FAILED' && runtime.lastCellError ? `Colab cell failed: ${redactSecrets(runtime.lastCellError).slice(0, 180)}` :
-            code === 'STOP_FIRST' ? '请先停止当前 Colab 实例，再切换账号或运行设置。' :
-            code === 'TOO_MANY_ACTIVE_RUNTIMES' ? 'Stop another runtime or select a different account.' :
-            `Colab: ${code.replaceAll('_', ' ').toLowerCase()}.`),
+          runtime.error = { code, message: formatColabError(code, status, detail, runtime.config.accelerator, runtime.lastCellError),
             retry_with_gpus: (['L4', 'T4', 'A100', 'NONE'] as const).filter(gpu => gpu !== runtime.config.accelerator), retry_with_accounts: accounts };
           if (runtime.phase !== 'ready' && runtime.phase !== 'needs_drive_consent') await this.phase(runtime, 'error');
         }
