@@ -29,7 +29,7 @@ export function findKrea2Engine(registry: StudioRegistry) {
 }
 
 export interface ReadinessItem {
-  id: 'placeholder_url' | 'output_dir' | 'krea2_pack' | 'colab_workflow' | 'probe';
+  id: 'placeholder_url' | 'output_dir' | 'krea2_pack' | 'colab_workflow' | 'probe' | 'direct_login' | 'direct_models';
   title: string;
   detail: string;
 }
@@ -43,7 +43,7 @@ export function getHttpReadinessItems({
   snapshot: BackendStatusEntry | null;
   workflowId: string;
 }): ReadinessItem[] {
-  if (backend.type !== 'http_comfy') return [];
+  if (backend.type !== 'http_comfy' && backend.type !== 'colab_direct') return [];
   const items: ReadinessItem[] = [];
   const placeholder = isPlaceholderHttpBackend(backend);
   const colab = isColabHttpBackend(backend);
@@ -65,6 +65,15 @@ export function getHttpReadinessItems({
       title: '准备好本地作品输出目录',
       detail: `当前输出目录「${registry.settings.output_dir}」尚不存在，首次生图前可一键创建或改为已有文件夹。`,
     });
+  }
+  if (backend.type === 'colab_direct') {
+    if (snapshot?.status !== 'ready' && snapshot?.status !== 'running') {
+      items.push({ id: 'direct_login', title: '登录 Google 并启动算力',
+        detail: '在运行抽屉中检测 uv 并登录 Google，然后选择 GPU 和环境，点击「一键启动」。' });
+      items.push({ id: 'direct_models', title: '检查模型源与工作流',
+        detail: '使用 Drive 时请按提示在浏览器授权；也支持 rclone 备用或公开 HF 模型直拉。' });
+    }
+    return items;
   }
   if (colab && !hasKrea2Engine) {
     items.push({

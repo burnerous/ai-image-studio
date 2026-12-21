@@ -20,10 +20,10 @@ export function hasFileError(error: unknown, ...codes: string[]): boolean {
   return error instanceof Error && 'code' in error && typeof error.code === 'string' && codes.includes(error.code);
 }
 
-export async function writeAtomic(path: string, data: string | Buffer): Promise<void> {
+export async function writeAtomic(path: string, data: string | Buffer, mode?: number): Promise<void> {
   const temporary = join(dirname(path), `.studio-${randomUUID()}.tmp`);
   try {
-    await writeFile(temporary, data, { encoding: 'utf8', flag: 'wx', flush: true });
+    await writeFile(temporary, data, { encoding: 'utf8', flag: 'wx', flush: true, mode });
     await rename(temporary, path);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => undefined);
@@ -86,7 +86,7 @@ async function recoverStaleLock(path: string): Promise<void> {
   }
 }
 
-async function acquireLock(path: string) {
+export async function acquireLock(path: string) {
   const deadline = performance.now() + LOCK_WAIT_MS;
   let delay = 15;
   while (true) {
@@ -118,6 +118,10 @@ export function assertActiveBackend(registry: Registry, backendId: string): void
 }
 
 export function sameBackendEndpoint(before: Backend, after: Backend): boolean {
+  if (before.type === 'colab_direct' && after.type === 'colab_direct') {
+    return (['accelerator', 'high_mem', 'launch_profile', 'model_source', 'drive_models_root', 'transport',
+      'idle_shutdown_minutes', 'proxy_url'] as const).every(key => before[key] === after[key]);
+  }
   return before.type === after.type
     && ('base_url' in before ? before.base_url : undefined) === ('base_url' in after ? after.base_url : undefined)
     && ('drive_models_root' in before ? before.drive_models_root : undefined) === ('drive_models_root' in after ? after.drive_models_root : undefined);

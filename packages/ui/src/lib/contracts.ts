@@ -1,4 +1,6 @@
 import type { inspectComfyApi } from '../../../server/src/comfy.js';
+import type { ColabStartOptions, ColabStateSnapshot, DriveMode, DirectBackend } from '../../../server/src/colab/manager.js';
+export type { ColabActionableError, ColabPhase, ColabStartOptions, ColabStateSnapshot, DriveMode, DirectBackend } from '../../../server/src/colab/manager.js';
 import type { HttpProbeResult } from '../../../server/src/probe.js';
 import type { CharacterEntry, getGalleryMeta, scanGallery } from '../../../server/src/scanners.js';
 import type {
@@ -65,7 +67,21 @@ type ProbeResponse = { backend_id: string; latency_ms: number } & (
   { stale: true } | (HttpProbeResult & { updated_at: string; stale?: false })
 );
 
+type ColabTarget = { backendId?: string };
+type Account = { email: string };
+type Confirmed = { ok: true };
 export interface StudioTools {
+  studio_colab_state: [ColabTarget, ColabStateSnapshot];
+  studio_colab_save_rclone_config: [{ rclone_config: string }, Confirmed];
+  studio_colab_begin_login: [ColabTarget & { include_drive_scope?: boolean }, { auth_url: string; redirect_uri: string; expires_at: string }];
+  studio_colab_complete_login: [ColabTarget & { callback_or_code: string }, Confirmed];
+  studio_colab_select_account: [Account, Confirmed];
+  studio_colab_remove_account: [Account, Confirmed];
+  studio_colab_start: [ColabTarget & ColabStartOptions, ColabStateSnapshot];
+  studio_colab_continue_drive: [ColabTarget & { mode: DriveMode }, ColabStateSnapshot];
+  studio_colab_restart_comfy: [ColabTarget, ColabStateSnapshot];
+  studio_colab_switch_transport: [ColabTarget & { transport: DirectBackend['transport'] }, ColabStateSnapshot];
+  studio_colab_stop: [ColabTarget, ColabStateSnapshot];
   open_studio: [{ backendId?: string }, { schema_version: 1; active_backend: Backend; counts: Counts; health: StudioHealth }];
   studio_bootstrap: [Empty, StudioBootstrap];
   studio_probe_backend: [{ backendId?: string }, ProbeResponse];

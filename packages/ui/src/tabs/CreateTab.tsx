@@ -2,6 +2,8 @@ import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, FolderPlus, Paper
 import { useCallback, useEffect, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { BackendControls } from '../components/BackendControls';
+import { ColabControls } from '../components/ColabControls';
+import type { ColabHost } from '../components/ColabDrawer';
 import { BackendReadinessCard, findKrea2Engine, getHttpReadinessItems, OnboardingCard, shouldShowOnboardingCard } from '../components/Onboarding';
 import type { ManageSection } from '../components/Onboarding';
 import { Empty, ErrorNotice, Field, SectionHeader, Thumb } from '../components/ui';
@@ -21,7 +23,7 @@ const none: Category = { type: 'none' };
 const EXAMPLE_IDEA = '雨后黄昏的复古街角咖啡馆，暖色橱窗灯光映在湿润石板路上，一只橘猫蹲在窗边看雨';
 
 export function CreateTab({
-  data, health, draft, setDraft, call, queue, host, saveSettings, onSubmit, copy,
+  data, health, draft, setDraft, call, queue, host, saveSettings, saveBackend, onSubmit, copy,
   inventoryStale, backendChanging, refreshing, retryBootstrap,
   probeBackend, openLaunchPage, onBackendAction, openManage, openGuide, ensureOutputDir,
   readinessDismissed = false, onDismissReadiness,
@@ -29,6 +31,7 @@ export function CreateTab({
   data: StudioBootstrap; health?: StudioHealth; draft: OrderDraft; setDraft: Dispatch<SetStateAction<OrderDraft>>;
   call: StudioClient; queue: ThumbnailQueue; host: ReturnType<typeof hostActions>;
   saveSettings: (settings: Partial<Settings>) => Promise<boolean>;
+  saveBackend: ColabHost['saveBackend'];
   onSubmit: (order: Order, attach: boolean, preferNew: boolean) => Promise<SubmissionResult>;
   copy: (text: string) => Promise<void>;
   inventoryStale: boolean; backendChanging: boolean; refreshing: boolean; retryBootstrap: () => Promise<void>;
@@ -197,7 +200,9 @@ export function CreateTab({
         </select></Field>
       </>}
     </div>
-    {backend && <BackendControls key={backend.id} backend={backend}
+    {backend?.type === 'colab_direct' ? <ColabControls key={backend.id} backend={backend} call={call}
+      openExternalLink={openLaunchPage} copy={copy} saveBackend={saveBackend}
+      backendChanging={backendChanging} retryBootstrap={retryBootstrap} /> : backend && <BackendControls key={backend.id} backend={backend}
       snapshot={snapshot} global={global}
       backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
       probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}

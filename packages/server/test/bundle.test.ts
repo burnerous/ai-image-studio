@@ -62,7 +62,7 @@ it('serves original covers when sharp cannot load, but rejects images over the e
   transport.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
   try {
     await client.connect(transport);
-    expect((await client.listTools()).tools).toHaveLength(25);
+    expect((await client.listTools()).tools).toHaveLength(36);
     const bootstrap = await client.callTool({ name: 'studio_bootstrap', arguments: {} });
     expect(bootstrap.isError).not.toBe(true);
     expect((await client.callTool({ name: 'studio_get_thumbnail', arguments: { path: image } })).structuredContent)

@@ -9,6 +9,9 @@ import { emptyBackendInventory } from './defaults.js';
 import { StudioError } from './errors.js';
 import { listPresetPacks, mergePresetPack } from './presets-pack.js';
 import { probeHttpBackend } from './probe.js';
+import { bridgeMessage, ColabRuntimeManager } from './colab/manager.js';
+import type { ColabBridge } from './colab/bridge-cli.js';
+import { ColabError } from './colab/protocol.js';
 import { assertActiveBackend, hasFileError, resolveDataDir, sameBackendEndpoint, StudioStore } from './registry.js';
 import type { StudioDocuments } from './registry.js';
 import { directoryAvailable, forwardSlashes, galleryOptionsSchema, getGalleryMeta, scanCharacters, scanGallery } from './scanners.js';
@@ -33,6 +36,7 @@ export interface StudioServerOptions {
   appHtmlPath?: string;
   assetsDir?: string;
   fetchImpl?: typeof fetch;
+  colabBridge?: ColabBridge;
 }
 
 function boundedError(message: string): string {
@@ -171,6 +175,8 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   await store.initialize();
   const thumbnails = new ThumbnailService(store.dataDir);
   const server = new McpServer({ name: 'ai-image-studio', version: '0.2.2' });
+  const colab = new ColabRuntimeManager(store, options.fetchImpl, undefined, options.colabBridge);
+  server.server.onclose = () => colab.dispose();
   const serverDir = options.serverDir ?? dirname(fileURLToPath(import.meta.url));
   const pluginRoot = resolve(serverDir, '..', '..');
   const devBundleRoot = resolve(serverDir, '..', '..', '..', 'plugin-bundle');
@@ -191,6 +197,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     run: (args: Args) => Record<string, unknown> | Promise<Record<string, unknown>>,
     metadata: Record<string, unknown> | null = APP_ONLY,
     limit = RESULT_LIMIT,
+    textMode: 'description' | 'json' = 'description',
   ) {
     // The SDK formats schema issues before invoking handlers. Bound those errors as well.
     const standard = inputSchema['~standard'];
@@ -208,12 +215,20 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     } };
     server.registerTool(name, { description, inputSchema: boundedInput, ...(metadata ? { _meta: metadata } : {}) }, async (args) => {
       try {
-        const result = successResult(description, await run(args));
-        if (Buffer.byteLength(JSON.stringify(result), 'utf8') >= limit) {
+        const result = await run(args);
+        if (textMode === 'json') {
+          const jsonText = JSON.stringify(result);
+          if (resultBytes(jsonText, result) < limit) return successResult(jsonText, result);
+        }
+        if (resultBytes(description, result) >= limit) {
           throw new StudioError('result_too_large', `The ${name} result exceeds its ${limit}-byte budget`);
         }
-        return result;
+        return successResult(description, result);
       } catch (error) {
+        if (name.startsWith('studio_colab_')) {
+          const code = error instanceof ColabError ? error.code : 'COLAB_FAILED';
+          return errorResult(new StudioError(code, bridgeMessage(code) ?? `Colab: ${code}`));
+        }
         return errorResult(error);
       }
     });
@@ -256,15 +271,43 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     return { output_dir: outputDir, created: !existed, health: await checkHealth(registry.settings) };
   });
 
+  const colabTarget = z.object({ backendId: idSchema.optional() });
+  const transportSchema = z.enum(['ws_tunnel', 'cloudflared']);
+  const accountSchema = z.object({ email: z.email() });
+  tool('studio_colab_state', 'Read Colab state.', colabTarget, ({ backendId }) => colab.snapshot(backendId));
+  tool('studio_colab_save_rclone_config', 'Save or clear authorized rclone configuration.',
+    z.object({ rclone_config: z.string().max(262144) }), input => colab.saveRcloneConfig(input.rclone_config));
+  tool('studio_colab_begin_login', 'Begin Google sign-in.', colabTarget.extend({ include_drive_scope: z.boolean().optional() }),
+    input => colab.beginLogin(input.include_drive_scope, input.backendId));
+  tool('studio_colab_complete_login', 'Complete Google sign-in.', colabTarget.extend({ callback_or_code: z.string().max(16384) }),
+    input => colab.completeLogin(input.callback_or_code, input.backendId));
+  tool('studio_colab_select_account', 'Select a Colab account.', accountSchema, input => colab.selectAccount(input.email));
+  tool('studio_colab_remove_account', 'Remove a Colab account.', accountSchema, input => colab.removeAccount(input.email));
+  tool('studio_colab_start', 'Attach or start Colab.', colabTarget.extend({
+    accelerator: z.enum(['NONE', 'T4', 'L4', 'A100']).optional(), high_mem: z.boolean().optional(),
+    launch_profile: z.enum(['krea2']).optional(),
+    model_source: z.enum(['drive_first', 'rclone_fallback', 'hf_direct']).optional(),
+    transport: transportSchema.optional(), account: z.email().optional(),
+  }), ({ backendId, ...options }) => colab.start(backendId, options));
+  tool('studio_colab_continue_drive', 'Continue Colab setup.', colabTarget.extend({
+    mode: z.enum(['retry_drive', 'fallback_rclone', 'fallback_hf']),
+  }), input => colab.continueAfterDriveConsent(input.backendId, input.mode));
+  tool('studio_colab_restart_comfy', 'Restart ComfyUI.', colabTarget, input => colab.restartComfyUI(input.backendId));
+  tool('studio_colab_switch_transport', 'Switch Colab transport.', colabTarget.extend({ transport: transportSchema }),
+    input => colab.switchTransport(input.backendId, input.transport));
+  tool('studio_colab_stop', 'Stop and release Colab.', colabTarget, input => colab.stopRuntime(input.backendId));
+
   tool('get_studio_config', 'Read the Studio configuration.', z.object({}), async () => {
     const { registry, remoteInventory, backendStatuses } = await store.initialize();
     const context = bootstrapContext(registry, remoteInventory, backendStatuses);
     const projected = projectBootstrapRegistry(registry, context);
-    const metadata = { remote_inventory: remoteInventory, backend_statuses: backendStatuses };
+    const endpoints = colab.activeEndpoints(registry.backends);
+    const metadata = { remote_inventory: remoteInventory, backend_statuses: backendStatuses,
+      ...(Object.keys(endpoints).length && { colab_active_endpoints: endpoints }) };
     const full = { ...projected, ...metadata };
-    if (resultBytes('Read the Studio configuration.', full) < RESULT_LIMIT) return full;
+    if (resultBytes(JSON.stringify(full), full) < RESULT_LIMIT) return full;
     return { ...bootstrapRegistry(registry, true), ...metadata };
-  }, null);
+  }, null, RESULT_LIMIT, 'json');
 
   tool('update_remote_inventory', 'Updated the backend inventory.', z.object({
     backendId: idSchema,
@@ -299,6 +342,12 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     if (backendId !== undefined) assertActiveBackend(registry, backendId);
     const backend = getBackend(registry, backendId);
     const before = getBackendStatus(backendStatuses, backend.id);
+    if (backend.type === 'colab_direct') {
+      const base_url = colab.activeEndpoints([backend])[backend.id];
+      const result = base_url ? await probeHttpBackend({ ...backend, type: 'http_comfy', base_url }, options.fetchImpl)
+        : { status: 'error', summary: 'Colab 运行时未启动，请先在面板点击「一键启动」', latency_ms: 0 };
+      return { backend_id: backend.id, ...result, updated_at: new Date().toISOString() };
+    }
     const probe = await probeHttpBackend(backend, options.fetchImpl);
     const saved = await store.updateBackendStatus(backend.id, (previous, documents) => {
       const current = getBackend(documents.registry, backend.id);
@@ -399,13 +448,22 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     }
     checkWorkflowBudget(workflow);
     return { workflow };
-  }, null);
+  }, null, RESULT_LIMIT, 'json');
   tool('studio_save_engine', 'Saved the Studio engine.', z.object({ engine: engineSchema, overwrite: overwriteExisting }),
     ({ engine, overwrite }) => save((registry) => registry.engines, engine, overwrite));
   tool('studio_delete_engine', 'Processed the engine deletion.', byId, ({ id }) => remove((registry) => registry.engines, id));
+  function requireStopped(id: string) {
+    if (colab.hasActiveRuntime(id)) throw new StudioError('STOP_FIRST', '请先停止运行中的 Colab 实例，再修改类型、停用或删除此后端。');
+  }
   tool('studio_save_backend', 'Saved the Studio backend.', z.object({ backend: backendSchema, overwrite: overwriteExisting }),
-    ({ backend, overwrite }) => save((registry) => registry.backends, backend, overwrite));
-  tool('studio_delete_backend', 'Processed the backend deletion.', byId, async ({ id }) => ({ id, deleted: await store.deleteBackend(id) }));
+    ({ backend, overwrite }) => save((registry) => {
+      if (backend.type !== 'colab_direct' || !backend.enabled) requireStopped(backend.id);
+      return registry.backends;
+    }, backend, overwrite));
+  tool('studio_delete_backend', 'Processed the backend deletion.', byId, async ({ id }) => {
+    requireStopped(id);
+    return { id, deleted: await store.deleteBackend(id) };
+  });
 
   const rawApiJson = z.union([z.string().min(1), comfyGraphSchema]);
   tool('studio_inspect_comfy_api', 'Inspected the ComfyUI API workflow.', z.object({ raw_api_json: rawApiJson }),

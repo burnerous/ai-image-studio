@@ -50,6 +50,10 @@ export function createDefaultRegistry(): Registry {
     backends: [
       { id: 'manual', name: '提示词与配方模式（零显卡开箱）', type: 'manual', enabled: true,
         notes: '无需本地 GPU 或云端服务，直接输出润色后的英文提示词、画幅与参数清单。' },
+      { id: 'colab_direct', name: 'Google Colab 一键直连', type: 'colab_direct', enabled: true,
+        accelerator: 'L4', high_mem: false, launch_profile: 'krea2', model_source: 'drive_first',
+        drive_models_root: '/content/drive/MyDrive/Krea2-Studio/models', transport: 'ws_tunnel', idle_shutdown_minutes: 30,
+        notes: '需安装 uv，然后在运行抽屉中登录 Google。' },
       { id: 'http_comfy_local', name: '本地 / 远端 ComfyUI HTTP API', type: 'http_comfy', enabled: false,
         base_url: 'http://127.0.0.1:8188', notes: '可填写本机独立 ComfyUI 服务地址，或 Colab 笔记本打印的临时 cloudflared HTTPS 隧道地址。' },
       { id: 'colab_tunnel', name: 'Colab ComfyUI（Cloudflare 隧道）', type: 'http_comfy', enabled: true,

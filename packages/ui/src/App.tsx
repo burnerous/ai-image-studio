@@ -368,6 +368,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
         </div> : <p className="status muted" role="status">正在加载工作台…</p>)}
         {snapshot && tab === 'create' && <CreateTab data={snapshot.data} health={health} draft={draft ?? initialOrder(snapshot.data.registry)}
           setDraft={changeDraft} call={call} queue={queue} host={host.actions} saveSettings={saveSettings} onSubmit={submit} copy={copy}
+          saveBackend={backend => persist(() => call('studio_save_backend', { backend, overwrite: true }), '已保存 Colab 设置。')}
           probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
           inventoryStale={snapshot.inventoryStale} backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
           openManage={openManage} openGuide={() => setGuideOpen(true)} ensureOutputDir={ensureOutputDir}

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { parseHttpUrl } from '../../../server/src/httpUrl.js';
 import { AspectField, EditorForm, EngineField, IdentityFields, LoraEditor, WorkflowField } from './registryFields';
 import { Field, Thumb } from './ui';
+import { ColabOptions, RuntimeFields } from './ColabFields';
 import { errorText, objectOf } from '../lib/client';
 import type { Backend, Engine, StudioRegistry, Style, TemplateWorkflow } from '../lib/contracts';
 import { defaultAspect } from '../lib/order';
@@ -211,8 +212,24 @@ export function EngineEditor({ engine, locked, save, form }: {
 }
 
 export const backendLabels: Record<Backend['type'], string> = {
+  colab_direct: 'Colab 一键直连',
   colab_drive: 'Colab + Drive', http_comfy: 'HTTP ComfyUI', cloud_api: 'Cloud API', manual: '手动执行',
 };
+
+export function switchBackendType(value: Backend, type: Backend['type']): Backend {
+  if (type === value.type) return value;
+  const { id, name, enabled, notes, launch_url } = value;
+  const common = { id, name, enabled, notes, launch_url };
+  switch (type) {
+    case 'colab_direct': return { ...common, type, accelerator: 'L4', high_mem: false, launch_profile: 'krea2',
+      model_source: 'drive_first', drive_models_root: '/content/drive/MyDrive/Krea2-Studio/models',
+      transport: 'ws_tunnel', idle_shutdown_minutes: 30 };
+    case 'colab_drive': return { ...common, type, drive_models_root: '' };
+    case 'http_comfy': return { ...common, type, base_url: value.type === 'cloud_api' ? value.base_url ?? '' : '' };
+    case 'cloud_api': return { ...common, type, base_url: value.type === 'http_comfy' ? value.base_url : undefined };
+    case 'manual': return { ...common, type };
+  }
+}
 
 export function BackendFields({ value, change, locked, active }: EditorProps<Backend> & { active: boolean }) {
   const patch = (fields: Partial<Backend>) => change({ ...value, ...fields } as Backend);
@@ -220,22 +237,19 @@ export function BackendFields({ value, change, locked, active }: EditorProps<Bac
     input.setCustomValidity(!input.value || parseHttpUrl(input.value) ? '' : '请输入无凭据的 HTTP 或 HTTPS 地址。');
     patch({ [key]: input.value || undefined });
   }
-  function changeType(type: Backend['type']) {
-    const { id, name, enabled, notes, launch_url } = value;
-    const common = { id, name, enabled, notes, launch_url };
-    switch (type) {
-      case 'colab_drive': change({ ...common, type, drive_models_root: '' }); break;
-      case 'http_comfy': change({ ...common, type, base_url: value.type === 'cloud_api' ? value.base_url ?? '' : '' }); break;
-      case 'cloud_api': change({ ...common, type, base_url: value.type === 'http_comfy' ? value.base_url : undefined }); break;
-      case 'manual': change({ ...common, type }); break;
-    }
-  }
   return <>
     <IdentityFields id={value.id} name={value.name} locked={locked} onChange={patch} />
-    <Field label="后端类型"><select value={value.type} onChange={(event) => changeType(event.target.value as Backend['type'])}>
+    <Field label="后端类型"><select value={value.type} onChange={(event) => change(switchBackendType(value, event.target.value as Backend['type']))}>
       {Object.entries(backendLabels).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
     </select></Field>
-    {value.type === 'colab_drive' && <Field label="Drive 模型根目录"><input required maxLength={1024} value={value.drive_models_root}
+    {value.type === 'colab_direct' && <>
+      <ColabOptions field="accelerator" value={value} patch={patch} />
+      <ColabOptions field="launch_profile" value={value} patch={patch} />
+      <ColabOptions field="model_source" value={value} patch={patch} />
+      <ColabOptions field="transport" value={value} patch={patch} />
+      <RuntimeFields value={value} patch={patch} />
+    </>}
+    {(value.type === 'colab_drive' || value.type === 'colab_direct') && <Field label="Drive 模型根目录"><input required maxLength={1024} value={value.drive_models_root}
       onChange={(event) => patch({ drive_models_root: event.target.value })} /></Field>}
     {(value.type === 'http_comfy' || value.type === 'cloud_api') && <Field label="服务地址"><input type="url"
       required={value.type === 'http_comfy'} maxLength={1024} value={value.base_url ?? ''}

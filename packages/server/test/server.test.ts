@@ -12,6 +12,9 @@ import { comfyGraph, temporaryDirectory } from './fixtures.js';
 
 const uri = 'ui://ai-image-studio/app.html';
 const appOnly = [
+  'studio_colab_state', 'studio_colab_save_rclone_config', 'studio_colab_begin_login',
+  'studio_colab_complete_login', 'studio_colab_select_account', 'studio_colab_remove_account', 'studio_colab_start',
+  'studio_colab_continue_drive', 'studio_colab_restart_comfy', 'studio_colab_switch_transport', 'studio_colab_stop',
   'studio_bootstrap', 'studio_list_characters', 'studio_get_thumbnail', 'studio_save_style', 'studio_delete_style',
   'studio_save_workflow', 'studio_delete_workflow', 'studio_inspect_comfy_api', 'studio_import_comfy_api',
   'studio_save_engine', 'studio_delete_engine', 'studio_save_backend', 'studio_delete_backend',
@@ -174,7 +177,11 @@ describe('AI Image Studio over MCP', () => {
     const bootstrap = await call('studio_bootstrap');
     expect(bootstrap.structuredContent).toHaveProperty('backend_status', status);
     expect(Buffer.byteLength(JSON.stringify(bootstrap), 'utf8')).toBeLessThan(100_000);
-    expect((await call('get_studio_config')).structuredContent).toHaveProperty('backend_statuses', { manual: status });
+    const config = await call('get_studio_config');
+    expect(config.structuredContent).toHaveProperty('backend_statuses', { manual: status });
+    const content = config.content[0];
+    if (content.type !== 'text') throw new Error('Expected configuration text');
+    expect(JSON.parse(content.text)).toEqual(config.structuredContent);
   });
 
   it('cleans up deleted backend snapshots under the same lock as concurrent writes', async () => {
@@ -565,7 +572,9 @@ describe('AI Image Studio over MCP', () => {
     await call('studio_save_workflow', { workflow });
     const install = (await call('studio_install_preset_pack', { packId: 'krea2_advanced' })).structuredContent;
     expect(install).toMatchObject({ installed: false, counts: { workflows: { skipped: 1 }, styles: { added: 8, skipped: 1 } } });
-    expect((await call('studio_get_workflow', { id: workflow.id })).structuredContent).toEqual({ workflow });
+    const result = await call('studio_get_workflow', { id: workflow.id });
+    expect(result.structuredContent).toEqual({ workflow });
+    expect(result.content).toEqual([{ type: 'text', text: JSON.stringify(result.structuredContent) }]);
   });
 
   it('rolls back preset merges that would exceed the bootstrap budget', async () => {
@@ -617,7 +626,7 @@ describe('AI Image Studio over MCP', () => {
     await call('studio_update_settings', { settings: { active_backend_id: 'manual' } });
     await call('studio_delete_backend', { id: backend.id });
     const { registry, remoteInventory } = await new StudioStore(temp()).initialize();
-    expect([registry.styles.length, registry.workflows.length, registry.engines.length, registry.backends.length]).toEqual([6, 1, 1, 3]);
+    expect([registry.styles.length, registry.workflows.length, registry.engines.length, registry.backends.length]).toEqual([6, 1, 1, 4]);
     expect(registry.settings).toMatchObject({ active_backend_id: 'manual', default_pre_gen_ask: true });
     expect(Object.hasOwn(remoteInventory, backend.id)).toBe(false);
     await call('studio_save_backend', { backend });
@@ -639,7 +648,7 @@ describe('AI Image Studio over MCP', () => {
   });
 
   it('keeps bootstrap usable when workflow graphs exceed its budget or contain inline images', async () => {
-    const largeGraph = { ...comfyGraph, '90': { class_type: 'CustomNode', inputs: { description: 'a'.repeat(110_000) } } };
+    const largeGraph = { ...comfyGraph, '90': { class_type: 'CustomNode', inputs: { description: 'a'.repeat(530_000) } } };
     const inlineGraph = { ...comfyGraph, '90': { class_type: 'LoadImageBase64', inputs: { image: 'data:image/png;base64,YQ==' } } };
     const fields = { engine_id: 'universal_comfy', node_mapping: { prompt_node_id: '8', prompt_field: 'text' } };
     const importGraph = (id: string, graph: typeof largeGraph | typeof inlineGraph) =>
@@ -659,7 +668,9 @@ describe('AI Image Studio over MCP', () => {
       ]) },
     });
     expect((await call('get_studio_config')).structuredContent).toMatchObject({ omitted_workflow_ids: ['starter_t2i', 'inline-graph', 'large-graph'] });
-    expect((await call('studio_get_workflow', { id: 'large-graph' })).structuredContent).toMatchObject({
+    const largeRead = await call('studio_get_workflow', { id: 'large-graph' });
+    expect(largeRead.content).toEqual([{ type: 'text', text: 'Read the Studio workflow.' }]);
+    expect(largeRead.structuredContent).toMatchObject({
       workflow: { id: 'large-graph', raw_api_json: largeGraph },
     });
     const inlineRead = await client.callTool({ name: 'studio_get_workflow', arguments: { id: 'inline-graph' } });

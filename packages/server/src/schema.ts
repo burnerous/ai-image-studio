@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { parseHttpUrl } from './httpUrl.js';
+import { isProxyUrl, parseHttpUrl } from './httpUrl.js';
 
 const tokenSchema = z.string().min(1).max(128);
 export const idSchema = tokenSchema.regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/, 'Expected a Studio ID');
@@ -34,6 +34,16 @@ const backendFields = {
   launch_url: z.union([z.literal(''), httpUrl]).optional(),
 };
 export const backendSchema = z.discriminatedUnion('type', [
+  z.object({ ...backendFields, type: z.literal('colab_direct'),
+    accelerator: z.enum(['NONE', 'T4', 'L4', 'A100']).default('L4'),
+    high_mem: z.boolean().default(false),
+    launch_profile: z.enum(['krea2']).catch('krea2').default('krea2'),
+    model_source: z.enum(['drive_first', 'rclone_fallback', 'hf_direct']).default('drive_first'),
+    drive_models_root: pathSchema.default('/content/drive/MyDrive/Krea2-Studio/models'),
+    transport: z.enum(['ws_tunnel', 'cloudflared']).default('ws_tunnel'),
+    idle_shutdown_minutes: z.int().min(0).max(480).default(30),
+    proxy_url: z.union([z.literal(''), z.string().max(1024).refine(isProxyUrl, 'Expected an HTTP(S) proxy origin only')]).optional(),
+  }),
   z.object({ ...backendFields, type: z.literal('colab_drive'), drive_models_root: pathSchema }),
   z.object({ ...backendFields, type: z.literal('http_comfy'), base_url: httpUrl }),
   z.object({ ...backendFields, type: z.literal('cloud_api'), base_url: httpUrl.optional() }),
@@ -45,7 +55,7 @@ export const backendStatusEntrySchema = z.object({
   summary: z.string().trim().min(1).max(240),
   runtime: z.string().trim().max(120).optional(),
   burn_rate: z.string().trim().max(64).optional(),
-  source: z.enum(['agent', 'http_probe', 'user']).default('agent'),
+  source: z.enum(['agent', 'http_probe', 'colab_direct', 'user']).default('agent'),
   updated_at: z.string().trim().min(1).max(64).pipe(z.iso.datetime({ offset: true })),
 });
 export const backendStatusesSchema = z.record(idSchema, backendStatusEntrySchema);

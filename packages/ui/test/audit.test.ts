@@ -38,12 +38,23 @@ function renderCreate(data: StudioBootstrap, options: {
 } = {}) {
   return renderToStaticMarkup(createElement(CreateTab, {
     data, health: options.health, draft: options.draft ?? initialOrder(data.registry), setDraft: vi.fn(), call, queue: new ThumbnailQueue(call),
-    host: options.host ?? hostActions({ message: {} }), saveSettings: vi.fn(), copy: vi.fn(), onSubmit: vi.fn(),
+    host: options.host ?? hostActions({ message: {} }), saveSettings: vi.fn(), saveBackend: vi.fn(), copy: vi.fn(), onSubmit: vi.fn(),
     inventoryStale: options.inventoryStale ?? false, backendChanging: false, refreshing: false, retryBootstrap: vi.fn(),
     probeBackend: vi.fn(), openLaunchPage: vi.fn(), onBackendAction: vi.fn(),
     readinessDismissed: options.readinessDismissed,
   }));
 }
+
+it('routes direct Colab to native controls rather than the notebook or agent actions', () => {
+  const data = bootstrap();
+  const direct = data.registry.backends.find(backend => backend.type === 'colab_direct')!;
+  data.registry.settings.active_backend_id = direct.id;
+  data.active_backend = direct;
+  const html = renderCreate(data);
+  expect(html).toContain('Colab 运行控制');
+  expect(html).toContain('运行抽屉');
+  expect(html).not.toMatch(/后端状态与控制|trycloudflare|检查\/预热/);
+});
 
 describe('backend switch recovery', () => {
   it('uses committed settings while withholding ordering until the backend inventory is refreshed', () => {
