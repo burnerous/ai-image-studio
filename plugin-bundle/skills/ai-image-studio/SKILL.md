@@ -22,6 +22,7 @@ description: 打开 AI Image Studio 工作台，处理 studio_order_v1 下单、
 
 ## ComfyUI 与 Colab
 
+- **Colab 一键直连（`colab_direct`）**：用户已在面板启动并显示就绪时，从 `get_studio_config` 的 `colab_active_endpoints[backend.id]` 读取本次活跃的本地认证 WS 桥接地址（`http://127.0.0.1:<端口>`）或临时隧道地址作为 `base_url` 提交 ComfyUI 请求；未启动或不在 `colab_active_endpoints` 中时，请用户在面板点击「一键启动」，不猜测端口。
 - **通用 HTTP**：启用并选择一个 `http_comfy` 后端。用 `/object_info/CheckpointLoaderSimple` 检查通用示例所选 checkpoint；若服务器没有示例文件，使用用户确认的兼容文生图 checkpoint，或在管理页编辑/导入该服务器的 API 工作流。六个入门风格都可使用同一个零 LoRA 示例。
 - **Colab HTTP**：将随包的 `notebooks/Krea2-Boot.ipynb` 打开到自己的 Colab，选择 GPU 后运行四个单元。把最后打印的临时 `https://*.trycloudflare.com` 填入 Colab HTTP 后端的 `base_url`；可将自己的 Colab 笔记本地址填入 `launch_url`，用于启动或停机。不要分享隧道地址或包含它的笔记本输出；用完停止最后一个单元，并在 Colab 断开并删除运行时。每次重启隧道都要更新地址。
 - **旧版 `colab_drive`**：保留读取旧注册表的兼容性，不尝试自动挂盘、上传或操作运行时。请用户手动运行上述笔记本并切到 `http_comfy`，或使用其已配置的独立后端。

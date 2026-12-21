@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > **安装前先了解一件事**：本插件是**可视化工作台**，**本身不自带免费显卡，也不内置大模型文件（`.safetensors`）**。
 > - **没有显卡也能马上用**：默认「提示词与配方模式」开箱即用，10 秒即可生成可直接复制到即梦、Midjourney、Nano Banana、网页 ComfyUI 等工具的高质量英文长提示词与参数清单。
-> - **想直接在面板里出图**：连接你自己运行的本地 ComfyUI，或使用仓库内置的 Google Colab 笔记本（无需额外安装 `colab-monitor`），即可直连生图并自动归档到本地作品画廊。
+> - **想直接在面板里出图**：连接你自己运行的本地 ComfyUI，或使用内置的 **Google Colab 一键直连**（点击登录即可自动建机、挂载 Drive 并启动，无需手动开浏览器复制临时隧道；也保留 `Krea2-Boot.ipynb` 手动隧道作为备用），成品自动归档到本地作品画廊。
 
 👉 **第一次用？强烈建议直接阅读保姆级图文流程：[零基础上手指南（docs/getting-started.md）](docs/getting-started.md)**（含工作原理图、概念关系图、3 条路线分步清单与踩坑 FAQ）。
 
@@ -17,7 +17,7 @@
 | --- | --- | --- | --- |
 | **① 零显卡马上试（默认）** | 不需要 | 选内置 6 种跨媒介画风 + 写一句中文想法 → 输出专业英文提示词与参数清单，复制到其他生图工具即可用 | ⭐ 10 秒上手 |
 | **② 连接本地 ComfyUI** | 需要本机/局域网已有 ComfyUI | 启用 HTTP 后端并探测连通，直接用内置工作流或导入你自己的 `workflow_api.json` 出图 | ⭐⭐ 2 分钟配通 |
-| **③ Google Colab 云端 GPU** | 不需要本地显卡（需 Colab + Drive） | 一键打开仓库自带的 `Krea2-Boot.ipynb`，复制临时隧道地址即可直连云端 L4 / A100 跑 Krea-2 出图 | ⭐⭐⭐ 跟着面板清单 4 步配通 |
+| **③ Google Colab 云端 GPU（推荐一键直连）** | 不需要本地显卡（需 Colab + Drive） | 面板内一键登录 Google、选 L4/A100/T4/CPU、实时看 CU 余额，走认证 WS 隧道零公网暴露直连 Krea-2 出图（也保留手动 `Krea2-Boot.ipynb` 兜底） | ⭐⭐ 1 分钟配通 |
 
 ---
 
@@ -39,6 +39,7 @@ flowchart LR
 - **Antigravity** 客户端
 - **Node.js**：`22.15+`、`24.x` 或 `26+`（可在终端执行 `node -v` 核对）
 - **npm**：`10+`
+- **`uv`（仅「Colab 一键直连」按需需要，可选）**：用于调用 Google 官方开源包 `google-colab-cli`，其余模式（纯提示词、本地 ComfyUI、手动 Colab 隧道）保持纯 Node.js 零 Python 依赖；未安装时面板抽屉会提供一键复制的官方安装命令。
 
 ### 2. 克隆并一键部署
 
@@ -69,10 +70,11 @@ npm run setup
 2. **连接本地 ComfyUI**：
    - 点击 **「画风与工作流管理 → 后端与路径」**，启用 `本地 / 远端 ComfyUI HTTP API`（默认 `http://127.0.0.1:8188`）；
    - 切回创作页选中该后端，按顶部 **「就绪检查清单」** 一键创建输出目录并点 **「在线探测」** 变绿即可出图。
-3. **连接 Google Colab 远程出图（同款演示体验）**：
-   - 在顶部「执行后端」切换为 **`Colab ComfyUI（Cloudflare 隧道）`**，点 **「打开启动页」** 在 Colab（推荐 L4 / A100）中依次运行 4 个单元；
-   - 复制控制台最后打印的 `https://*.trycloudflare.com` 填入该后端的 `base_url`；
-   - 跟着面板顶部的 **「就绪检查清单」** 依次点击：**一键创建目录 → 导入 Krea-2 预设包 → 一键切到 Krea-2 无 LoRA 工作流 → 在线探测变绿**，即可直接生图。
+3. **连接 Google Colab 远程出图（推荐：一键直连）**：
+   - 在顶部「执行后端」切换为 **`Colab ComfyUI（一键直连）`**（若提示未装 `uv`，按抽屉内的一键复制命令安装后点「重新检测 uv」）；
+   - 点击 **「登录 Google」 → 「一键登录 Google」** 完成一次浏览器登录（首次会自动准备 `google-colab-cli` 组件，约 30–60 秒，仅一次）；
+   - 选择 GPU（推荐 **L4 / A100**；也支持 T4 或 0 CU 试跑的 **CPU**），点击 **「一键启动」**；若首次挂载 Drive，按黄色提示条在浏览器完成一次官方授权，回到抽屉点 **「已完成授权，重试挂载 Drive」** 即可自动启动 ComfyUI 并建立本地认证 WS 隧道（零公网暴露）；
+   - **备用方式（零 Python 依赖）**：仍可切到 `Colab ComfyUI（Cloudflare 隧道）`，手动运行 `Krea2-Boot.ipynb` 并填入临时隧道地址。
 
 ---
 
@@ -82,8 +84,8 @@ npm run setup
   默认是「提示词与配方模式」（零显卡体验）。需要直接出图时，请切换到本地 ComfyUI 或 Colab 后端。
 - **提示「输出目录不可用」怎么办？**
   新电脑默认还没建 `~/Pictures/AI-Image-Studio` 文件夹。直接点提示条里的 **「一键创建目录」** 按钮，或在「管理 → 后端与路径」改成已有文件夹。
-- **Colab 在线探测变绿了，为什么生图还报错？**
-  Colab 笔记本拉取的是 **Krea-2** 底模，而默认工作流是通用 SD1.5 示例。请导入 **Krea-2 进阶预设包**，并将工作流切到 **`Krea 2 Turbo 标准 API（无 LoRA）`**（面板检查清单提供一键切换）。
+- **Colab 已就绪 / 在线探测变绿了，为什么生图还报错？**
+  Colab 运行环境拉取的是 **Krea-2** 底模，而默认工作流是通用 SD1.5 示例。请先导入 **Krea-2 进阶预设包**，并将工作流切到 **`Krea 2 Turbo 标准 API（无 LoRA）`**（面板检查清单提供一键切换）。
 - **导入进阶预设包后，选「白垩光 / 极光旧梦」提示缺 LoRA？**
   预设包不含第三方权重文件。可直接使用零 LoRA 的 6 个跨媒介画风或 `raw` 档，也可按 [docs/model-sources.md](docs/model-sources.md) 自行下载或挂入自己的风格/角色 LoRA。
 - **角色区为什么收起来了 / 作品画廊为什么是空的？**
@@ -127,7 +129,7 @@ node scripts/setup.mjs --skip-build
 ├── packages/
 │   ├── server/          # TypeScript MCP Server (@modelcontextprotocol/server + zod + sharp)
 │   └── ui/              # React 19 + @modelcontextprotocol/ext-apps + Vite Singlefile (app.html)
-├── plugin-bundle/       # plugin.json、mcp_config.json、SKILL.md、内置封面、工作流、Notebook 与 Worker
+├── plugin-bundle/       # plugin.json、mcp_config.json、SKILL.md、内置封面、工作流、Notebook 与 Worker（含 colab_bridge.py）
 ├── scripts/             # 跨平台 setup.mjs、deploy-global.mjs 与 Windows install-global.ps1
 ├── docs/                # 公开用户指南（零基础上手、Colab、模型清单、提示词与调参笔记）
 └── LICENSE              # MIT License
