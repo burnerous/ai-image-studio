@@ -39,17 +39,29 @@ function decode(payload: Buffer, binary: boolean) {
   return JSON.parse(decoder.decode(payload));
 }
 
+export const DEFAULT_KEEPALIVE_MS = 25_000;
+
 export class Channel {
   private pending: Buffer = Buffer.alloc(0);
   private fragments: Buffer[] = [];
   private bytes = 0;
   private kind = 0;
+  private heartbeat?: ReturnType<typeof setInterval>;
   closed = false;
   receive?: (message: unknown) => void;
   disconnected?: () => void;
-  constructor(private socket: Duplex, readonly session: string, head: Buffer) {
+  constructor(private socket: Duplex, readonly session: string, head: Buffer, keepaliveMs = DEFAULT_KEEPALIVE_MS) {
+    if ('setKeepAlive' in socket && typeof socket.setKeepAlive === 'function') socket.setKeepAlive(true, 15_000);
     socket.on('error', () => this.close()).on('close', () => this.close()).on('end', () => this.close());
     socket.on('data', data => this.parse(data));
+    if (keepaliveMs > 0) {
+      this.heartbeat = setInterval(() => {
+        if (this.closed || !this.socket.writable) return;
+        try { this.socket.write(frame(9, Buffer.alloc(0))); }
+        catch { this.close(); }
+      }, keepaliveMs);
+      this.heartbeat.unref();
+    }
     if (head.length) this.parse(head);
   }
   send(message: unknown) {
@@ -59,6 +71,10 @@ export class Channel {
   close(reason = Buffer.alloc(0) as Buffer) {
     if (this.closed) return;
     this.closed = true;
+    if (this.heartbeat) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+    }
     if (this.socket.writable) this.socket.end(frame(8, reason));
     setTimeout(() => this.socket.destroy(), 500).unref();
     this.disconnected?.();

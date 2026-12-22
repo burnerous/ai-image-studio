@@ -139,7 +139,7 @@ export async function attachOrder(
   }), '宿主未能附带配置。');
 }
 
-const appInfo = { name: 'AI Image Studio', version: '0.3.0' };
+const appInfo = { name: 'AI Image Studio', version: '0.3.1' };
 const capabilities = {};
 
 export function useStudioHost() {

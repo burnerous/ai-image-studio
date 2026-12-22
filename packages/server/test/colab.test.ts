@@ -4,7 +4,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { connect, Server } from 'node:net';
 import { join } from 'node:path';
-import type { Duplex } from 'node:stream';
+import { Duplex } from 'node:stream';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -15,7 +15,7 @@ import { ColabSecretStore, protect, redactSecrets } from '../src/colab/secrets.j
 import { ColabError, ColabProtocol, JupyterSession, requestJson, type DirectBackend } from '../src/colab/protocol.js';
 import { createUvColabBridge, resolveBridgeScriptPath, type ColabBridge } from '../src/colab/bridge-cli.js';
 import { ColabRuntimeManager } from '../src/colab/manager.js';
-import { connectChannel } from '../src/colab/channel.js';
+import { Channel, connectChannel } from '../src/colab/channel.js';
 import { bootstrap, launch, readWatchdog, stopTunnel, watchdog } from '../src/colab/profiles.js';
 import { temporaryDirectory } from './fixtures.js';
 
@@ -624,6 +624,30 @@ it.each([{ frame: [129, 126, 0, 2, 123, 125] }, { frame: [129, 3, 34, 255, 34] }
   socket.write(Buffer.from(frame));
   await closed;
   expect(channel.closed).toBe(true);
+});
+
+it('sends periodic WebSocket ping keepalive frames and stops them on close', async () => {
+  const written: Buffer[] = [];
+  const socket = new Duplex({
+    read() {},
+    write(chunk, _encoding, callback) {
+      written.push(Buffer.from(chunk));
+      callback();
+    },
+  });
+
+  const channel = new Channel(socket, 'keepalive-session', Buffer.alloc(0), 25);
+  await new Promise(resolve => setTimeout(resolve, 90));
+  const pings = written.filter(buf => buf.length === 6 && buf[0] === 0x89 && buf[1] === 0x80);
+  expect(pings.length).toBeGreaterThanOrEqual(2);
+
+  socket.push(Buffer.from([0x8a, 0x00]));
+  expect(channel.closed).toBe(false);
+
+  channel.close();
+  const countAtClose = written.length;
+  await new Promise(resolve => setTimeout(resolve, 80));
+  expect(written.length).toBe(countAtClose);
 });
 
 it('keeps secrets out of MCP responses and exposes only the ready bridge to the model', async () => {
