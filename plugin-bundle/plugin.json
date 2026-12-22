@@ -1,7 +1,7 @@
 {
   "name": "ai-image-studio",
   "displayName": "AI Image Studio",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Antigravity 原生可视化 AI 出图工作台（MCP App）：浏览画风与角色缩略图、管理多底模与 ComfyUI 工作流、按多后端解耦下单并检索本地成品画廊。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

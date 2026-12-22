@@ -174,7 +174,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   const store = new StudioStore(options.dataDir ?? resolveDataDir());
   await store.initialize();
   const thumbnails = new ThumbnailService(store.dataDir);
-  const server = new McpServer({ name: 'ai-image-studio', version: '0.3.3' });
+  const server = new McpServer({ name: 'ai-image-studio', version: '0.3.4' });
   const colab = new ColabRuntimeManager(store, options.fetchImpl, undefined, options.colabBridge);
   server.server.onclose = () => colab.dispose();
   const serverDir = options.serverDir ?? dirname(fileURLToPath(import.meta.url));

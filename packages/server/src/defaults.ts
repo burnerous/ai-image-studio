@@ -45,7 +45,7 @@ export function createDefaultRegistry(): Registry {
     schema_version: 1,
     settings: {
       output_dir: join(homedir(), 'Pictures', 'AI-Image-Studio'), local_loras_dir: '', k2_plugin_dir: '',
-      active_backend_id: 'manual', default_pre_gen_ask: false, onboarding_dismissed: false,
+      active_backend_id: 'manual', default_pre_gen_ask: false, onboarding_dismissed: false, dismissed_readiness_backends: [],
     },
     backends: [
       { id: 'manual', name: '提示词与配方模式（零显卡开箱）', type: 'manual', enabled: true,

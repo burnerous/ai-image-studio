@@ -342,9 +342,12 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
     await openOriginalInSidePane(host.app, path);
   }
 
-  const dismissReadiness = useCallback((backendId: string) => {
+  function dismissReadiness(backendId: string) {
     setDismissedReadinessBackends((current) => current.includes(backendId) ? current : [...current, backendId]);
-  }, []);
+    const saved = latest.current?.data.registry.settings.dismissed_readiness_backends ?? [];
+    if (saved.includes(backendId)) return;
+    void saveSettings({ dismissed_readiness_backends: [...new Set([...saved, backendId])].slice(-64) });
+  }
 
   function changeDraft(update: SetStateAction<OrderDraft>) {
     if (!data) return;
@@ -372,7 +375,10 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
           probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
           inventoryStale={snapshot.inventoryStale} backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
           openManage={openManage} openGuide={() => setGuideOpen(true)} ensureOutputDir={ensureOutputDir}
-          readinessDismissed={dismissedReadinessBackends.includes(snapshot.data.registry.settings.active_backend_id)}
+          readinessDismissed={
+            dismissedReadinessBackends.includes(snapshot.data.registry.settings.active_backend_id)
+            || (snapshot.data.registry.settings.dismissed_readiness_backends ?? []).includes(snapshot.data.registry.settings.active_backend_id)
+          }
           onDismissReadiness={dismissReadiness} />}
         {data && tab === 'manage' && <ManageTab registry={data.registry} health={health} call={call} queue={queue}
           persist={persist} saveSettings={saveSettings} styleSeed={styleSeed} notify={notify} openExternal={openLaunchPage}

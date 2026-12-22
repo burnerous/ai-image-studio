@@ -106,6 +106,7 @@ export class ColabProtocol {
     return z.union([z.object({ assignment: assignment.nullable() }), z.object({ cleaned_up: z.literal(true) })]).parse(data);
   }
   async unassign(endpoint: string, signal?: AbortSignal) { await this.call('unassign', { endpoint }, undefined, signal); }
+  async keepAlive(endpoint: string, signal?: AbortSignal) { await this.call('keep-alive', { endpoint }, 30_000, signal); }
   async drive(endpoint: string, propagate = false, xsrfToken?: string) {
     await this.call('drive-consent', { endpoint, propagate, ...(xsrfToken && { xsrf_token: xsrfToken }) });
   }

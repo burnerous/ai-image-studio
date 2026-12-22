@@ -1166,6 +1166,38 @@ it('transitions to error and tears down bridge when the remote VM is gone on dis
   }, { timeout: 3000 });
 });
 
+it('sends periodic control-plane keep-alive pings while ready, tolerates transient errors, and stops on shutdown', async () => {
+  const mock = await peer();
+  let keepAliveCalls = 0;
+  const wrappedBridge = mockBridge(async (command, payload) => {
+    if (command === 'keep-alive') {
+      keepAliveCalls++;
+      if (keepAliveCalls === 1) throw new ColabError('CONNECTION_FAILED');
+      return { alive: true };
+    }
+    return mock.bridge.run(command, payload);
+  });
+  const store = new StudioStore(temp());
+  await store.updateRegistry(registry => { registry.settings.active_backend_id = config.id; });
+  const manager = new ColabRuntimeManager(store, fetch, await seeded(), wrappedBridge, { renewMs: 0, keepAliveMs: 30 });
+  cleanup.push(() => manager.dispose());
+
+  const ready = await manager.start(config.id, { model_source: 'hf_direct' });
+  expect(ready.phase).toBe('ready');
+
+  await vi.waitFor(async () => {
+    expect(keepAliveCalls).toBeGreaterThanOrEqual(2);
+    const snapshot = await manager.state(config.id);
+    expect(snapshot.phase).toBe('ready');
+    expect(snapshot.logs).toContain('keep_alive_deferred: CONNECTION_FAILED');
+  }, { timeout: 3000 });
+
+  await manager.stopRuntime(config.id);
+  const afterStop = keepAliveCalls;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  expect(keepAliveCalls).toBe(afterStop);
+});
+
 it('keeps secrets out of MCP responses and exposes only the ready bridge to the model', async () => {
   const mock = await peer();
   const store = new StudioStore(temp());

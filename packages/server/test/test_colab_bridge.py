@@ -254,9 +254,19 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.request.call_args.kwargs['headers']['X-Goog-Colab-Token'], 'tok-2')
 
     def test_drive_multipart_and_endpoint_validation(self):
-        for command in ('unassign', 'drive-consent'):
+        for command in ('unassign', 'keep-alive', 'drive-consent'):
             self.assertFalse(self.invoke(command, dict(access_token='access', endpoint='../vm'))['ok'])
         self.request.assert_not_called()
+        self.request.return_value = SimpleNamespace(status_code=200, text='')
+        self.assertEqual(self.invoke('keep-alive', dict(access_token='access', endpoint='vm-1')), {'ok': True, 'data': {'alive': True}})
+        keep = self.request.call_args.kwargs
+        self.assertEqual(keep['method'], 'GET')
+        self.assertEqual(keep['url'], 'https://colab.research.google.com/tun/m/vm-1/keep-alive/')
+        self.assertEqual(keep['params'], {'authuser': '0'})
+        self.assertEqual(keep['headers']['X-Colab-Tunnel'], 'Google')
+        self.assertEqual(keep['headers']['X-Colab-Client-Agent'], 'colab-cli')
+        self.assertEqual(keep['timeout'], 15)
+        self.request.reset_mock()
         self.request.side_effect = [response({'token': 'xsrf'}), response({'success': True}), response({'success': True})]
         self.assertTrue(self.invoke('drive-consent', dict(access_token='access', endpoint='vm', propagate=True))['ok'])
         first, dry, real = [call.kwargs for call in self.request.call_args_list]

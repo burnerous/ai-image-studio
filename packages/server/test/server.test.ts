@@ -802,8 +802,12 @@ describe('AI Image Studio over MCP', () => {
 
   it('creates the configured output directory on explicit request and persists onboarding dismissal', async () => {
     const missingDir = join(temp(), 'nested', 'outputs');
-    const updated = await call('studio_update_settings', { settings: { output_dir: missingDir, onboarding_dismissed: true } });
-    expect(updated.structuredContent).toMatchObject({ settings: { output_dir: missingDir, onboarding_dismissed: true } });
+    const updated = await call('studio_update_settings', {
+      settings: { output_dir: missingDir, onboarding_dismissed: true, dismissed_readiness_backends: ['colab_direct'] },
+    });
+    expect(updated.structuredContent).toMatchObject({
+      settings: { output_dir: missingDir, onboarding_dismissed: true, dismissed_readiness_backends: ['colab_direct'] },
+    });
     expect((await call('open_studio')).structuredContent).toMatchObject({ health: { output_dir_available: false } });
 
     const created = await call('studio_ensure_output_dir');

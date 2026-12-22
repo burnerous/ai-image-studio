@@ -169,7 +169,7 @@ export function BackendReadinessCard({
         type="button"
         className="button icon-button text-button readiness-close"
         aria-label="关闭待完成的基础设置提示"
-        title="关闭提示"
+        title="不再显示此提示"
         onClick={onDismiss}
       >
         <X size={16} aria-hidden="true" />

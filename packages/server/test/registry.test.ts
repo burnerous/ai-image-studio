@@ -19,7 +19,7 @@ describe('StudioStore', () => {
     registry.settings = {
       output_dir: 'X:\\Studio Example\\Gallery', local_loras_dir: 'X:\\Studio Example\\loras',
       k2_plugin_dir: 'X:\\Studio Example\\Editorial', active_backend_id: legacyBackend.id,
-      default_pre_gen_ask: true, onboarding_dismissed: false,
+      default_pre_gen_ask: true, onboarding_dismissed: false, dismissed_readiness_backends: [],
     };
     registry.styles[0].cover_image = 'X:\\Studio Example\\Gallery\\cover.webp';
     const file = join(temp(), 'studio_registry.json');
@@ -32,11 +32,11 @@ describe('StudioStore', () => {
   it('defaults omitted optional settings when loading a hand-edited registry', async () => {
     const store = new StudioStore(temp());
     const { registry } = await store.initialize();
-    const { local_loras_dir, k2_plugin_dir, onboarding_dismissed, ...settings } = registry.settings;
-    expect([local_loras_dir, k2_plugin_dir, onboarding_dismissed]).toEqual(['', '', false]);
+    const { local_loras_dir, k2_plugin_dir, onboarding_dismissed, dismissed_readiness_backends, ...settings } = registry.settings;
+    expect([local_loras_dir, k2_plugin_dir, onboarding_dismissed, dismissed_readiness_backends]).toEqual(['', '', false, []]);
     await writeFile(join(temp(), 'studio_registry.json'), JSON.stringify({ ...registry, settings }), 'utf8');
     expect((await store.initialize()).registry.settings).toEqual({
-      ...settings, local_loras_dir: '', k2_plugin_dir: '', onboarding_dismissed: false,
+      ...settings, local_loras_dir: '', k2_plugin_dir: '', onboarding_dismissed: false, dismissed_readiness_backends: [],
     });
   });
 

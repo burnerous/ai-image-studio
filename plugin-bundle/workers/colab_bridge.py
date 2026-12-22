@@ -120,8 +120,10 @@ class ControlPlane:
         self.headers = {'Accept': 'application/json', 'Authorization': f'Bearer {access_token}',
                         'X-Colab-Client-Agent': 'colab-cli'}
 
-    def call(self, route, params=None, initial=None, multipart=False, timeout=30):
+    def call(self, route, params=None, initial=None, multipart=False, timeout=30, extra_headers=None):
         headers = self.headers.copy()
+        if extra_headers:
+            headers.update(extra_headers)
         body = {}
         if initial is not None:
             if not initial.get('token'):
@@ -140,6 +142,10 @@ class ControlPlane:
             if error.status != 404:
                 raise
         return {'unassigned': True}
+
+    def keep_alive(self, endpoint):
+        self.call(endpoint_id(endpoint) + '/keep-alive/', timeout=15, extra_headers={'X-Colab-Tunnel': 'Google'})
+        return {'alive': True}
 
     @staticmethod
     def assign_params(accelerator, high_mem, nbh):
@@ -287,6 +293,8 @@ def execute(command, payload):
                                         payload.get('nbh'), payload.get('cleanup') is True)
         if command == 'unassign':
             return api.unassign(payload['endpoint'])
+        if command == 'keep-alive':
+            return api.keep_alive(payload['endpoint'])
         if command == 'drive-consent':
             return api.drive(payload['endpoint'], payload.get('propagate') is True, payload.get('xsrf_token'))
         raise Failure('INVALID_COMMAND')

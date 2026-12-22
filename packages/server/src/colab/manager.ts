@@ -65,8 +65,9 @@ export type ColabStateSnapshot = {
   actionable_error?: ColabActionableError; assign_progress?: ColabAssignProgress; runtime?: string; balance?: number; burn_rate?: number;
   transport?: DirectBackend['transport']; model_source?: DirectBackend['model_source'];
 };
-export type ColabReconnectOptions = { renewMs?: number; retryDelaysMs?: number[] };
+export type ColabReconnectOptions = { renewMs?: number; retryDelaysMs?: number[]; keepAliveMs?: number };
 const DEFAULT_RENEW_MS = 45 * 60 * 1000;
+const DEFAULT_KEEP_ALIVE_MS = 5 * 60 * 1000;
 const DEFAULT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
 const DEFAULT_ASSIGN_POLICY = {
   maxAttempts: 8, maxDurationMs: 180_000, backoffsMs: [4_000, 8_000, 14_000, 20_000, 25_000],
@@ -109,6 +110,7 @@ type Runtime = {
   api?: ColabProtocol; vm?: string; session?: JupyterSession; bridge?: Awaited<ReturnType<typeof createBridge>>;
   url?: string; consent?: string; error?: ColabActionableError; balance?: number; rate?: number; monitor?: NodeJS.Timeout; launchId?: string;
   renewTimer?: NodeJS.Timeout; reconnecting?: Promise<JupyterSession | undefined>;
+  keepAliveTimer?: NodeJS.Timeout; keepAliveAbort?: AbortController;
 };
 
 export class ColabRuntimeManager extends ColabLogin {
@@ -121,12 +123,14 @@ export class ColabRuntimeManager extends ColabLogin {
   private lifetime = new AbortController();
   private preparing = false;
   private readonly renewMs: number;
+  private readonly keepAliveMs: number;
   private readonly retryDelaysMs: number[];
   private readonly assignPolicy: ColabAssignPolicy;
   constructor(private store: StudioStore, private fetcher: typeof fetch = fetch, secrets = new ColabSecretStore(store.dataDir),
     bridge: ColabBridge = createUvColabBridge(), reconnect: ColabReconnectOptions = {}, assignPolicy: Partial<ColabAssignPolicy> = {}) {
     super(secrets, bridge);
     this.renewMs = reconnect.renewMs ?? DEFAULT_RENEW_MS;
+    this.keepAliveMs = reconnect.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
     this.retryDelaysMs = reconnect.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.assignPolicy = { ...DEFAULT_ASSIGN_POLICY, ...assignPolicy };
   }
@@ -559,6 +563,30 @@ export class ColabRuntimeManager extends ColabLogin {
       if (runtime.session === session && runtime.phase === 'ready') void this.recoverSession(runtime, session, 'renew');
     }, delayMs).unref();
   }
+  private scheduleKeepAlive(runtime: Runtime, api: ColabProtocol, endpoint: string) {
+    clearTimeout(runtime.keepAliveTimer);
+    runtime.keepAliveTimer = undefined;
+    runtime.keepAliveAbort?.abort();
+    runtime.keepAliveAbort = undefined;
+    const active = () => !this.lifetime.signal.aborted && !this.stopping.has(runtime.id)
+      && runtime.phase === 'ready' && runtime.api === api && runtime.vm === endpoint;
+    if (this.keepAliveMs <= 0 || !active()) return;
+    runtime.keepAliveTimer = setTimeout(async () => {
+      if (!active()) return;
+      const controller = new AbortController();
+      runtime.keepAliveAbort = controller;
+      try { await api.keepAlive(endpoint, controller.signal); }
+      catch (error) {
+        if (!controller.signal.aborted && active()) {
+          const detail = error instanceof ColabError ? error.code : error instanceof Error ? error.message : 'UNKNOWN';
+          this.log(runtime, `keep_alive_deferred: ${detail}`);
+        }
+      } finally {
+        if (runtime.keepAliveAbort === controller) runtime.keepAliveAbort = undefined;
+      }
+      if (active()) this.scheduleKeepAlive(runtime, api, endpoint);
+    }, this.keepAliveMs).unref();
+  }
   private recoverSession(runtime: Runtime, staleSession: JupyterSession, reason: 'renew' | 'disconnect'): Promise<JupyterSession | undefined> {
     if (runtime.reconnecting) return runtime.reconnecting;
     const active = () => !this.lifetime.signal.aborted && !this.stopping.has(runtime.id)
@@ -616,6 +644,10 @@ export class ColabRuntimeManager extends ColabLogin {
     clearTimeout(runtime.monitor);
     clearTimeout(runtime.renewTimer);
     runtime.renewTimer = undefined;
+    clearTimeout(runtime.keepAliveTimer);
+    runtime.keepAliveTimer = undefined;
+    runtime.keepAliveAbort?.abort();
+    runtime.keepAliveAbort = undefined;
     runtime.bridge?.close();
     runtime.bridge = undefined;
     runtime.url = undefined;
@@ -648,6 +680,7 @@ export class ColabRuntimeManager extends ColabLogin {
     }
     await this.phase(runtime, 'ready');
     this.scheduleRenew(runtime, session);
+    if (runtime.api && runtime.vm) this.scheduleKeepAlive(runtime, runtime.api, runtime.vm);
     if (runtime.config.idle_shutdown_minutes) this.monitor(runtime, session);
   }
   private monitor(runtime: Runtime, session: JupyterSession) {
@@ -711,6 +744,7 @@ if marker.exists() and 'STUDIO_IDLE_SHUTDOWN${launchId}' in marker.read_text(): 
     }
     this.stopping.add(backend.id);
     pending?.startupAbort?.abort('stop');
+    pending?.keepAliveAbort?.abort();
     if (pending?.phase === 'bootstrapping' || pending?.phase === 'attaching') pending.session?.close();
     return this.operate(backend.id, async runtime => {
       this.stopping.delete(backend.id);
