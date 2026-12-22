@@ -14,7 +14,7 @@ import { backendSchema } from '../src/schema.js';
 import { ColabSecretStore, protect, redactSecrets } from '../src/colab/secrets.js';
 import { ColabError, ColabProtocol, JupyterSession, requestJson, type DirectBackend } from '../src/colab/protocol.js';
 import { createUvColabBridge, resolveBridgeScriptPath, type ColabBridge } from '../src/colab/bridge-cli.js';
-import { ColabRuntimeManager } from '../src/colab/manager.js';
+import { ColabRuntimeManager, type ColabAssignPolicy } from '../src/colab/manager.js';
 import { Channel, connectChannel } from '../src/colab/channel.js';
 import { bootstrap, launch, readWatchdog, stopTunnel, watchdog } from '../src/colab/profiles.js';
 import { temporaryDirectory } from './fixtures.js';
@@ -124,10 +124,11 @@ async function peer() {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error();
   const base = `http://127.0.0.1:${address.port}`;
+  const vm = { endpoint: 'existing', variant: 1, machineShape: 0, accelerator: 'L4',
+    runtimeProxyInfo: { url: base, token: 'proxy-private' } };
   const bridge = mockBridge(async command => {
     calls.push(command);
-    if (command === 'list-assignments') return { assignments: [{ endpoint: 'existing', variant: 1, machineShape: 0,
-      accelerator: 'L4', runtimeProxyInfo: { url: base, token: 'proxy-private' } }] };
+    if (command === 'list-assignments') return { assignments: [vm] };
     if (command === 'usage') return { balance: 12, rate: 1.25 };
     if (command === 'drive-consent') {
       if (info.consent) throw new ColabError('CONSENT_REQUIRED', 403, 'https://accounts.google.com/consent?state=display-only', 'private-xsrf');
@@ -136,7 +137,7 @@ async function peer() {
     if (command === 'unassign') return { unassigned: true };
     throw new Error('Unexpected command');
   });
-  return { bridge, info, codes, calls, uploads, base, sockets };
+  return { bridge, info, codes, calls, uploads, base, sockets, vm };
 }
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 const client = { client_id: 'owned-client', client_secret: 'private-client-value' };
@@ -156,11 +157,11 @@ async function seeded() {
   });
   return secrets;
 }
-function mockBridge(run: (command: string, payload: Record<string, unknown>) => Promise<unknown>): ColabBridge {
+function mockBridge(run: (command: string, payload: Record<string, unknown>, options?: Parameters<ColabBridge['run']>[2]) => Promise<unknown>): ColabBridge {
   return { warmed: false, checkUv: async () => ({ available: true, installCommand: 'install' }), run: run as ColabBridge['run'] };
 }
-const managerFor = (bridge: ColabBridge, secrets: ColabSecretStore) => {
-  const manager = new ColabRuntimeManager(new StudioStore(temp()), fetch, secrets, bridge);
+const managerFor = (bridge: ColabBridge, secrets: ColabSecretStore, policy?: Partial<ColabAssignPolicy>) => {
+  const manager = new ColabRuntimeManager(new StudioStore(temp()), fetch, secrets, bridge, {}, policy);
   cleanup.push(() => manager.dispose());
   return manager;
 };
@@ -212,6 +213,7 @@ it('redacts registered secrets, email, encoded headers, fields and consent redir
   expect(redactSecrets(rclone)).toBe('[redacted]');
   expect(redactSecrets(encodeURIComponent(rclone))).toBe('[redacted]');
   for (const value of ['Bearer hidden', 'access_token=hidden', '"refresh_token":"hidden"', 'client_secret: hidden',
+    'xsrf_token=hidden', 'xsrf-token=hidden', '"xsrfToken":"hidden"', 'nbh=hidden',
     'X-Colab-Runtime-Proxy-Token: hidden', 'X-Goog-Colab-Token: hidden', '?colab-runtime-proxy-token=hidden',
     'unauthorized_redirect_uri=https://accounts.google.com/hidden', client.client_secret, email, account.refresh_token]) {
     for (const form of [value, encodeURIComponent(value), encodeURIComponent(encodeURIComponent(value))]) {
@@ -358,10 +360,16 @@ it('refuses mismatched active GPUs and quota failures without retrying other acc
   const calls: string[] = [];
   const manager = managerFor(mockBridge(async command => {
     calls.push(command);
-    if (command === 'list-assignments') return { assignments: occupied ? [{ endpoint: 'busy', accelerator: 'T4' }] : [] };
+    if (command === 'list-assignments') return { assignments: occupied ? [
+      { endpoint: 'busy', accelerator: 'T4' }, { endpoint: 'busy2', accelerator: 'T4' },
+      { endpoint: 'cpu', variant: 0 }, { endpoint: 'other', accelerator: 'unknown-model' },
+      { endpoint: 'gpu', accelerator: 'A100' },
+    ] : [] };
     throw new ColabError('TOO_MANY_ACTIVE_RUNTIMES', 412);
   }), await seeded());
-  expect((await manager.start()).actionable_error).toMatchObject({ code: 'GPU_MISMATCH', retry_with_accounts: [another] });
+  const mismatch = (await manager.start()).actionable_error;
+  expect(mismatch).toMatchObject({ code: 'GPU_MISMATCH', retry_with_accounts: [another], detected_gpus: ['T4', 'NONE', 'A100'] });
+  expect(mismatch?.message).toMatch(/T4、CPU、A100/);
   expect(calls).toHaveLength(1);
   occupied = false;
   expect((await manager.start()).actionable_error).toMatchObject({ code: 'TOO_MANY_ACTIVE_RUNTIMES', retry_with_gpus: expect.arrayContaining(['T4']) });
@@ -394,13 +402,445 @@ it('reports HTTP status and redacted detail for REQUEST_FAILED assign errors', a
     const manager = managerFor(mockBridge(async command => {
       if (command === 'list-assignments') return { assignments: [] };
       throw new ColabError('REQUEST_FAILED', item.status, undefined, undefined, item.detail);
-    }), await seeded());
+    }), await seeded(), { maxAttempts: 1 });
     const state = await manager.start();
     expect(state.logs).toContain(item.log);
     expect(state.actionable_error?.code).toBe('REQUEST_FAILED');
     expect(state.actionable_error?.message).toMatch(item.message);
     expect(JSON.stringify(state)).not.toContain(account.access_token);
   }
+});
+
+it('combines per-call and lifetime cancellation, including during token refresh', async () => {
+  const secrets = await seeded();
+  const run = vi.fn().mockResolvedValueOnce({ assignments: [] }).mockResolvedValueOnce({ assignment: null });
+  const lifetime = new AbortController(), attempt = new AbortController(), check = new AbortController();
+  const api = new ColabProtocol(secrets, email, mockBridge(run), undefined, fetch, lifetime.signal);
+  await api.list(attempt.signal);
+  await api.reconcileAssign(config, 'x'.repeat(44), { signal: check.signal });
+  attempt.abort();
+  expect(run.mock.calls[0][2].signal.aborted).toBe(true);
+  expect(run.mock.calls[1][2].signal.aborted).toBe(false);
+  await secrets.update(data => { data.accounts[email].expires_at = 0; });
+  run.mockImplementationOnce((_command, _payload, { signal }) => untilAborted(signal));
+  const refresh = new AbortController();
+  const assigning = api.assign(config, refresh.signal);
+  await vi.waitFor(() => expect(run.mock.calls.at(-1)?.[0]).toBe('refresh-token'));
+  refresh.abort();
+  await expect(assigning).rejects.toThrow('ABORTED');
+  lifetime.abort();
+  expect(run.mock.calls[1][2].signal.aborted).toBe(true);
+  expect(run).toHaveBeenCalledTimes(3);
+});
+
+function untilAborted(signal?: AbortSignal) {
+  return new Promise<never>((_, reject) => {
+    if (!signal || signal.aborted) return reject(new Error('Missing live abort signal'));
+    signal.addEventListener('abort', () => reject(new ColabError('ABORTED')), { once: true });
+  });
+}
+
+it('shows headless retry progress, reconciles twice, and keeps one assignment ID through the next POST', async () => {
+  const mock = await peer();
+  let posts = 0;
+  const run = vi.fn(async (command: string, payload: Record<string, unknown>, options?: Parameters<ColabBridge['run']>[2]) => {
+    if (command === 'list-assignments') return { assignments: [] };
+    if (command === 'reconcile-assign') return { assignment: null };
+    if (command === 'assign') {
+      if (++posts === 1) throw new ColabError('REQUEST_FAILED', 503, undefined, undefined, account.access_token);
+      return mock.vm;
+    }
+    return mock.bridge.run(command, payload, options);
+  });
+  const manager = managerFor(mockBridge(run), await seeded(), { maxAttempts: 2, backoffsMs: [500], jitterRatio: 0 });
+  const starting = manager.start(undefined, { model_source: 'hf_direct', high_mem: true });
+  await vi.waitFor(() => expect(run.mock.calls[2]?.[0]).toBe('reconcile-assign'));
+  const state = await manager.snapshot();
+  expect(state.phase).toBe('assigning');
+  expect(state.assign_progress).toEqual({ mode: 'headless', attempt: 1, max_attempts: 2, elapsed_sec: 0,
+    last_status: 503, next_retry_in_sec: 1 });
+  const nbh = run.mock.calls[1][1].nbh;
+  expect(nbh).toMatch(/^[A-Za-z0-9_.-]{44}$/);
+  expect(JSON.stringify(state)).not.toContain(String(nbh));
+  expect(JSON.stringify(state)).not.toContain(account.access_token);
+  const ready = await starting;
+  expect(ready.phase).toBe('ready');
+  expect(ready.assign_progress).toBeUndefined();
+  expect(ready.logs).toEqual(expect.arrayContaining(['assigning: attempt 1/2', 'assigning: HTTP 503, retry in 1s', 'assigning: attempt 2/2']));
+  expect(run.mock.calls.slice(0, 5).map(([command]) => command)).toEqual(['list-assignments', 'assign', 'reconcile-assign', 'reconcile-assign', 'assign']);
+  for (const [command, payload, options] of run.mock.calls.slice(1, 5)) {
+    expect(payload).toMatchObject({ nbh, accelerator: 'L4', high_mem: true });
+    if (command === 'assign') {
+      expect(payload.single_attempt).toBe(true);
+      expect(options?.timeoutMs).toBe(130_000);
+    } else expect(payload.cleanup).toBe(false);
+  }
+});
+
+it.each([1, 2])('adopts a late VM on reconciliation %i without another POST or release', async foundOn => {
+  const mock = await peer();
+  let checks = 0, posts = 0;
+  const manager = managerFor(mockBridge(async (command, payload) => {
+    if (command === 'list-assignments') return { assignments: [] };
+    if (command === 'assign') { posts++; throw new ColabError('CONNECTION_FAILED'); }
+    if (command === 'reconcile-assign') return { assignment: ++checks === foundOn ? mock.vm : null };
+    return mock.bridge.run(command, payload);
+  }), await seeded(), { backoffsMs: [1], jitterRatio: 0 });
+  expect((await manager.start(undefined, { model_source: 'hf_direct' })).phase).toBe('ready');
+  expect([posts, checks]).toEqual([1, foundOn]);
+  expect(mock.calls).not.toContain('unassign');
+});
+
+it('bounds a blocked POST by the overall budget and checks for a late VM before giving up', async () => {
+  const mock = await peer();
+  const calls: string[] = [];
+  const manager = managerFor(mockBridge(async (command, payload, options) => {
+    calls.push(command);
+    if (command === 'list-assignments') return { assignments: [] };
+    if (command === 'assign') return untilAborted(options?.signal);
+    if (command === 'reconcile-assign' && !payload.cleanup && !options?.signal?.aborted) return { assignment: mock.vm };
+    return mock.bridge.run(command, payload);
+  }), await seeded(), { maxDurationMs: 100 });
+  const ready = await manager.start(undefined, { model_source: 'hf_direct' });
+  expect(ready.phase).toBe('ready');
+  expect(calls).toEqual(['list-assignments', 'assign', 'reconcile-assign', 'usage']);
+});
+
+it.each([400, 401, 403, 412, 429, 0])('does not reconcile or retry terminal assignment failure %i', async status => {
+  const code = status === 412 ? 'TOO_MANY_ACTIVE_RUNTIMES' : status ? 'REQUEST_FAILED' : 'ABORTED';
+  const run = vi.fn().mockResolvedValueOnce({ assignments: [] }).mockRejectedValue(new ColabError(code, status));
+  const manager = managerFor(mockBridge(run), await seeded(), { backoffsMs: [1] });
+  const state = await manager.start();
+  expect(state.actionable_error?.code).toBe(code);
+  expect(state.actionable_error?.can_adopt_web).toBeUndefined();
+  expect(run.mock.calls.map(([command]) => command)).toEqual(['list-assignments', 'assign']);
+});
+
+it.each([502, 503, 504, 'CONNECTION_FAILED', 'BRIDGE_TIMEOUT'])('offers web adoption after exhausting %s retries', async failure => {
+  let posts = 0;
+  const manager = managerFor(mockBridge(async command => {
+    if (command === 'list-assignments') return { assignments: [] };
+    if (command === 'reconcile-assign') return { assignment: null };
+    posts++;
+    throw typeof failure === 'number' ? new ColabError('REQUEST_FAILED', failure) : new ColabError(failure);
+  }), await seeded(), { maxAttempts: 2, backoffsMs: [1], jitterRatio: 0 });
+  const state = await manager.start();
+  expect(posts).toBe(2);
+  expect(state.phase).toBe('error');
+  expect(state.assign_progress).toBeUndefined();
+  expect(state.actionable_error).toMatchObject({ can_adopt_web: true, message: expect.stringContaining('网页开卡并接管') });
+  expect(state.actionable_error?.message).toContain('/tun/m/assign');
+});
+
+it.each(['bridge', 'backoff'])('cancels during a long %s and only cleans up that headless assignment', async stage => {
+  let nbh: unknown, blocked = false, aborted = false;
+  const cleanups: unknown[] = [];
+  const manager = managerFor(mockBridge(async (command, payload, options) => {
+    if (command === 'list-assignments') return { assignments: [] };
+    if (command === 'assign') {
+      nbh = payload.nbh;
+      if (stage === 'backoff') throw new ColabError('REQUEST_FAILED', 408);
+      blocked = true;
+      try { return await untilAborted(options?.signal); } finally { aborted = true; }
+    }
+    if (command === 'reconcile-assign' && blocked) {
+      cleanups.push([payload.nbh, payload.cleanup, options?.signal?.aborted]);
+      return { assignment: { endpoint: 'late' } };
+    }
+    if (command === 'unassign') {
+      cleanups.push(payload.endpoint);
+      return { unassigned: true };
+    }
+    blocked = true;
+    return { assignment: null };
+  }), await seeded(), { backoffsMs: [60_000], jitterRatio: 0, cleanupBackoffsMs: [0] });
+  const starting = manager.start();
+  await vi.waitFor(() => expect(blocked).toBe(true));
+  const state = await manager.stopRuntime();
+  expect(state.phase).toBe('idle');
+  expect(state.assign_progress).toBeUndefined();
+  expect(state.actionable_error).toBeUndefined();
+  expect(aborted).toBe(stage === 'bridge');
+  await starting;
+  expect(cleanups).toEqual([[nbh, false, false], 'late']);
+  expect(state.logs.join(' ')).not.toMatch(/ABORTED|COLAB_FAILED/);
+});
+
+it('owns late cleanup until unassign finishes and skips an intervening superseded start', async () => {
+  const mock = await peer();
+  const release = Promise.withResolvers<void>();
+  const events: string[] = [];
+  let nbh: unknown, checks = 0;
+  const manager = managerFor(mockBridge(async (command, payload, options) => {
+    if (command === 'list-assignments') {
+      events.push('list');
+      return { assignments: nbh ? [mock.vm] : [] };
+    }
+    if (command === 'assign') {
+      nbh = payload.nbh;
+      return untilAborted(options?.signal);
+    }
+    if (command === 'reconcile-assign') {
+      events.push(payload.nbh === nbh && !payload.cleanup ? 'check' : 'unsafe');
+      return { assignment: ++checks === 2 ? { endpoint: 'late' } : null };
+    }
+    if (command === 'unassign') {
+      events.push('release ' + payload.endpoint);
+      await release.promise;
+      events.push('released');
+      return { unassigned: true };
+    }
+    return mock.bridge.run(command, payload);
+  }), await seeded(), { cleanupBackoffsMs: [0, 5, 5] });
+  const first = manager.start();
+  await vi.waitFor(() => expect(nbh).toBeTruthy());
+  const stop = manager.stopRuntime().then(state => { events.push('stopped'); return state; });
+  try {
+    await vi.waitFor(() => expect(events).toContain('release late'));
+    const superseded = manager.start(config.id, { accelerator: 'A100' });
+    const next = manager.start(config.id, { model_source: 'hf_direct' });
+    // A state read is a barrier for the two queued requests, even while cleanup is held.
+    await manager.state(config.id);
+    expect(events).toEqual(['list', 'check', 'check', 'release late']);
+    release.resolve();
+    expect((await stop).phase).toBe('idle');
+    await Promise.all([first, superseded]);
+    expect((await next).phase).toBe('ready');
+    expect(events).toEqual(['list', 'check', 'check', 'release late', 'released', 'stopped', 'list']);
+  } finally { release.resolve(); }
+});
+
+it('bounds cancellation cleanup even when the reconciliation request stalls', async () => {
+  let posted = false, timedOut = false;
+  const manager = managerFor(mockBridge(async (command, _payload, options) => {
+    if (command === 'list-assignments') return { assignments: [] };
+    if (command === 'assign') { posted = true; return untilAborted(options?.signal); }
+    try { return await untilAborted(options?.signal); } finally { timedOut = true; }
+  }), await seeded(), { cleanupBackoffsMs: [0, 1], cleanupTimeoutMs: 60 });
+  const first = manager.start();
+  await vi.waitFor(() => expect(posted).toBe(true));
+  expect((await manager.stopRuntime(undefined, { cancelOnly: true })).phase).toBe('idle');
+  expect(timedOut).toBe(true);
+  await first;
+});
+
+it('lets another backend adopt during backoff and protects its VM from cancellation cleanup', async () => {
+  const mock = await peer();
+  const second = 'colab_second';
+  await new StudioStore(temp()).updateRegistry(registry => {
+    registry.backends.push({ ...config, id: second, name: 'Second' });
+  });
+  let lists = 0, checks = 0;
+  const manager = managerFor(mockBridge(async (command, payload) => {
+    if (command === 'list-assignments') return { assignments: ++lists === 1 ? [] : [mock.vm] };
+    if (command === 'assign') throw new ColabError('REQUEST_FAILED', 503);
+    if (command === 'reconcile-assign') return { assignment: ++checks === 1 ? null : mock.vm };
+    return mock.bridge.run(command, payload);
+  }), await seeded(), { backoffsMs: [60_000], jitterRatio: 0, cleanupBackoffsMs: [0] });
+  const first = manager.start(config.id);
+  try {
+    await vi.waitFor(async () => expect((await manager.state(config.id)).assign_progress?.next_retry_in_sec).toBeGreaterThan(0));
+    expect(await readdir(temp())).not.toContain('.colab-assignment.lock');
+    const ready = await manager.adoptWebRuntime(second, { wait: false, model_source: 'hf_direct' });
+    expect(ready.phase).toBe('ready');
+    expect((await manager.stopRuntime(config.id)).phase).toBe('idle');
+    expect(checks).toBe(2);
+    expect(mock.calls).not.toContain('unassign');
+    expect(await manager.state(second)).toMatchObject({ phase: 'ready', endpoint: ready.endpoint });
+  } finally { await manager.stopRuntime(config.id); await first; }
+});
+
+it('rechecks endpoint ownership when a headless POST returns after another backend adopted it', async () => {
+  const mock = await peer();
+  const second = 'colab_second';
+  await new StudioStore(temp()).updateRegistry(registry => { registry.backends.push({ ...config, id: second }); });
+  const posted = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  let lists = 0;
+  const manager = managerFor(mockBridge(async (command, payload) => {
+    if (command === 'list-assignments') return { assignments: ++lists === 1 ? [] : [mock.vm] };
+    if (command === 'assign') { posted.resolve(); await finish.promise; return mock.vm; }
+    return mock.bridge.run(command, payload);
+  }), await seeded());
+  const first = manager.start(config.id);
+  await posted.promise;
+  try {
+    expect(await readdir(temp())).not.toContain('.colab-assignment.lock');
+    expect((await manager.adoptWebRuntime(second, { wait: false, model_source: 'hf_direct' })).phase).toBe('ready');
+  } finally { finish.resolve(); }
+  expect((await first).actionable_error?.code).toBe('ALREADY_ATTACHED');
+  await manager.stopRuntime(config.id);
+  expect(mock.calls).toEqual(['usage']);
+});
+
+it('keeps the mismatch account and never assigns or waits if its matching VM disappears', async () => {
+  const secrets = await seeded();
+  await secrets.update(data => { data.accounts[another].access_token = 'account-b-access'; });
+  const run = vi.fn().mockResolvedValueOnce({ assignments: [{ endpoint: 'b', accelerator: 'T4' }] })
+    .mockResolvedValueOnce({ assignments: [] }).mockResolvedValueOnce({ assignments: [{ endpoint: 'other', accelerator: 'A100' }] });
+  const manager = managerFor(mockBridge(run), secrets);
+  const mismatch = await manager.start(undefined, { account: another });
+  expect(mismatch.active_account).toBe(email);
+  expect(mismatch.actionable_error).toMatchObject({ code: 'GPU_MISMATCH', detected_account: another, detected_gpus: ['T4'] });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await manager.adoptWebRuntime(undefined, { account: mismatch.actionable_error?.detected_account,
+      accelerator: 'T4', wait: false, adopt_only: true });
+    expect(result).toMatchObject({ phase: 'error', actionable_error: { code: 'RUNTIME_MISSING' } });
+    expect(result.logs).not.toContain('waiting_web_runtime');
+    expect(result.runtime).toBeUndefined();
+  }
+  expect(run.mock.calls.map(([name, payload]) => [name, payload.access_token])).toEqual(
+    Array(3).fill(['list-assignments', 'account-b-access']));
+});
+
+it('rejects ambiguous or unknown web runtimes before attach, including duplicate exact matches', async () => {
+  const t4 = { endpoint: 'a', accelerator: 'T4' };
+  const run = vi.fn().mockResolvedValueOnce({ assignments: [t4, { endpoint: 'b', accelerator: 'A100' }] })
+    .mockResolvedValueOnce({ assignments: [t4, { ...t4, endpoint: 'b' }] })
+    .mockResolvedValueOnce({ assignments: [{ endpoint: 'c', accelerator: 'UNKNOWN' }] })
+    .mockResolvedValueOnce({ assignments: [{ endpoint: 'd', variant: 1 }] });
+  const manager = managerFor(mockBridge(run), await seeded());
+  const ambiguous = await manager.adoptWebRuntime(undefined, { wait: false });
+  expect(ambiguous.actionable_error).toMatchObject({ code: 'AMBIGUOUS_RUNTIME', detected_gpus: ['T4', 'A100'] });
+  expect(ambiguous.actionable_error?.message).toMatch(/T4.*A100/);
+  expect((await manager.adoptWebRuntime(undefined, { wait: false, accelerator: 'T4', adopt_only: true })).actionable_error?.code)
+    .toBe('AMBIGUOUS_RUNTIME');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await manager.adoptWebRuntime(undefined, { wait: false, accelerator: 'L4' });
+    expect(result.actionable_error?.code).toBe('UNKNOWN_ACCELERATOR');
+    expect(result.runtime).toBeUndefined();
+  }
+  expect(run.mock.calls.map(([name]) => name)).toEqual(Array(4).fill('list-assignments'));
+});
+
+it('expires a provisional web probe on snapshot without expiring an active poll', async () => {
+  const manager = managerFor(mockBridge(async () => ({ assignments: [] })), await seeded(),
+    { webProbeExpiryMs: 30, webPollIntervalMs: 10 });
+  expect((await manager.adoptWebRuntime(undefined, { wait: false })).phase).toBe('waiting_web_runtime');
+  await vi.waitFor(async () => expect((await manager.snapshot()).phase).toBe('idle'));
+  expect((await manager.state()).assign_progress).toBeUndefined();
+  await manager.adoptWebRuntime(undefined, { wait: false });
+  const waiting = manager.adoptWebRuntime(undefined, { wait: true });
+  await vi.waitFor(async () => expect((await manager.state()).assign_progress?.attempt).toBeGreaterThan(4));
+  expect((await manager.stopRuntime(undefined, { cancelOnly: true })).phase).toBe('idle');
+  await waiting;
+});
+
+it('adopts a single known web GPU and requires a unique explicit match among multiple VMs', async () => {
+  const mock = await peer();
+  const releases: unknown[] = [];
+  const manager = managerFor(mockBridge(async (command, payload) => {
+    if (command === 'list-assignments') {
+      const t4 = { ...mock.vm, endpoint: 't4', accelerator: 'T4' };
+      return { assignments: releases.length ? [{ ...mock.vm, endpoint: 'cpu', accelerator: 'NONE' }, t4, mock.vm] : [t4] };
+    }
+    if (command === 'unassign') releases.push(payload.endpoint);
+    return mock.bridge.run(command, payload);
+  }), await seeded());
+  const ready = await manager.adoptWebRuntime(undefined, { wait: false, accelerator: 'L4', model_source: 'hf_direct' });
+  expect(ready).toMatchObject({ phase: 'ready', runtime: 'Colab T4' });
+  expect(ready.logs.join(' ')).toMatch(/adopted_web_runtime: T4.*可关闭网页标签/);
+  expect(mock.codes.join('')).toContain('STUDIO_IDLE_SHUTDOWN');
+  expect((await manager.adoptWebRuntime()).actionable_error?.code).toBe('STOP_FIRST');
+  expect(await manager.stopRuntime(undefined, { cancelOnly: true })).toMatchObject({ phase: 'ready', endpoint: ready.endpoint });
+  expect(releases).toEqual([]);
+  await manager.stopRuntime();
+  expect(await manager.adoptWebRuntime(undefined, { accelerator: 'L4' })).toMatchObject({ phase: 'needs_drive_consent', runtime: 'Colab L4' });
+  expect((await manager.adoptWebRuntime()).actionable_error?.code).toBe('STOP_FIRST');
+  expect((await manager.stopRuntime(undefined, { cancelOnly: true })).phase).toBe('needs_drive_consent');
+  await manager.stopRuntime();
+  expect(releases).toEqual(['t4', 'existing']);
+  expect(mock.calls).not.toContain('assign');
+});
+
+it('returns a web probe immediately, then polls until a different GPU appears and bootstraps it', async () => {
+  const mock = await peer();
+  let available = false, polls = 0;
+  const manager = managerFor(mockBridge(async (command, payload) => {
+    if (command === 'list-assignments') {
+      if (++polls === 2) throw new ColabError('REQUEST_FAILED', 503);
+      return { assignments: available ? [{ ...mock.vm, accelerator: 'A100' }] : [] };
+    }
+    return mock.bridge.run(command, payload);
+  }), await seeded(), { webPollIntervalMs: 10 });
+  const options = { accelerator: 'L4', model_source: 'hf_direct' } as const;
+  const probe = await manager.adoptWebRuntime(undefined, { ...options, wait: false });
+  expect(probe.phase).toBe('waiting_web_runtime');
+  expect(probe.assign_progress).toEqual({ mode: 'web_wait', attempt: 0, max_attempts: 0, elapsed_sec: 0 });
+  const pending = manager.adoptWebRuntime(undefined, { ...options, wait: true });
+  await vi.waitFor(async () => expect((await manager.snapshot()).assign_progress?.attempt).toBeGreaterThan(1));
+  available = true;
+  const ready = await pending;
+  expect(ready).toMatchObject({ phase: 'ready', runtime: 'Colab A100' });
+  expect(ready.assign_progress).toBeUndefined();
+  expect(ready.logs).toContain('waiting_web_runtime: HTTP 503');
+  expect(ready.logs.slice(-3)).toEqual(['attaching', 'bootstrapping', 'ready']);
+  expect(mock.calls).toEqual(['usage']);
+});
+
+it('rejects adoption during bootstrap without waiting on the startup queue or replacing the VM', async () => {
+  const mock = await peer();
+  mock.info.holdBootstrap = true;
+  const manager = managerFor(mock.bridge, await seeded());
+  const starting = manager.adoptWebRuntime(undefined, { model_source: 'hf_direct' });
+  await vi.waitFor(() => expect(mock.codes.join('')).toContain('STUDIO_READY'));
+  const blocked = await manager.adoptWebRuntime(undefined, { wait: false, account: another });
+  expect(blocked).toMatchObject({ phase: 'bootstrapping', active_account: email, actionable_error: { code: 'STOP_FIRST' } });
+  expect(await manager.stopRuntime(undefined, { cancelOnly: true })).toMatchObject({ phase: 'bootstrapping', runtime: 'Colab L4' });
+  expect(mock.calls).not.toContain('unassign');
+  expect((await manager.stopRuntime()).phase).toBe('idle');
+  await starting;
+  expect(mock.calls).toEqual(['list-assignments', 'usage', 'unassign']);
+});
+
+it('switches from an in-flight headless POST to web adoption without cleaning up the newly visible VM', async () => {
+  const mock = await peer();
+  let entered = false, aborted = false;
+  const calls: string[] = [];
+  const manager = managerFor(mockBridge(async (command, payload, options) => {
+    calls.push(command);
+    if (command === 'list-assignments') return { assignments: aborted ? [mock.vm] : [] };
+    if (command === 'assign') {
+      entered = true;
+      try { return await untilAborted(options?.signal); } finally { aborted = true; }
+    }
+    return mock.bridge.run(command, payload);
+  }), await seeded());
+  const pending = manager.start();
+  await vi.waitFor(() => expect(entered).toBe(true));
+  const next = await manager.adoptWebRuntime(undefined, { wait: false, model_source: 'hf_direct' });
+  await pending;
+  expect(next.phase).toBe('ready');
+  expect(calls).toEqual(['list-assignments', 'assign', 'list-assignments', 'usage']);
+});
+
+it('interrupts a blocked web poll on replacement and on stop without assigning or releasing anything', async () => {
+  let polls = 0, aborted = 0;
+  const manager = managerFor(mockBridge(async (command, _payload, options) => {
+    if (command !== 'list-assignments') throw new Error('unexpected write');
+    polls++;
+    try { return await untilAborted(options?.signal); } finally { aborted++; }
+  }), await seeded());
+  const first = manager.adoptWebRuntime();
+  await vi.waitFor(() => expect(polls).toBe(1));
+  const second = manager.adoptWebRuntime();
+  await vi.waitFor(() => expect(polls).toBe(2));
+  const state = await manager.stopRuntime(undefined, { cancelOnly: true });
+  await Promise.all([first, second]);
+  expect(aborted).toBe(2);
+  expect(state.phase).toBe('idle');
+  expect(state.assign_progress).toBeUndefined();
+  expect(state.actionable_error).toBeUndefined();
+});
+
+it('times out an empty web wait with an actionable retry', async () => {
+  const run = vi.fn().mockResolvedValue({ assignments: [] });
+  const manager = managerFor(mockBridge(run), await seeded(), { webPollIntervalMs: 5, webWaitTimeoutMs: 100 });
+  const result = await manager.adoptWebRuntime();
+  expect(result).toMatchObject({ phase: 'error', actionable_error: {
+    code: 'WEB_RUNTIME_TIMEOUT', can_adopt_web: true, message: expect.stringContaining('超时'),
+  } });
+  expect(result.assign_progress).toBeUndefined();
+  expect(new Set(run.mock.calls.map(([command]) => command))).toEqual(new Set(['list-assignments']));
 });
 
 it('checks expiry even after a failed queue poll and attempts independent VM release after cleanup', () => {
@@ -747,6 +1187,8 @@ it('keeps secrets out of MCP responses and exposes only the ready bridge to the 
     expect(JSON.stringify(state)).not.toMatch(/private-|owned-client/);
     const started = await call('studio_colab_start', { model_source: 'hf_direct' });
     expect(started?.phase).toBe('ready');
+    expect(await call('studio_colab_adopt', { backendId: config.id, wait: false, accelerator: 'T4' }))
+      .toMatchObject({ phase: 'ready', actionable_error: { code: 'STOP_FIRST' } });
     const result = await connection.callTool({ name: 'get_studio_config', arguments: {} });
     const model = result.structuredContent;
     expect(model).toHaveProperty('colab_active_endpoints', { colab_direct: started?.endpoint });
@@ -762,5 +1204,19 @@ it('keeps secrets out of MCP responses and exposes only the ready bridge to the 
       expect(await call('studio_save_backend', { backend, overwrite: true })).toMatchObject(blocked);
     }
     expect((await store.initialize()).registry.backends.find(item => item.id === config.id)).toMatchObject({ type: 'colab_direct', enabled: true });
+    expect(await call('studio_colab_stop')).toMatchObject({ phase: 'idle' });
+    expect(await call('studio_colab_adopt', { account: email, accelerator: 'T4', wait: false, adopt_only: true }))
+      .toMatchObject({ phase: 'error', actionable_error: { code: 'RUNTIME_MISSING' } });
+    const adopted = await call('studio_colab_adopt', {
+      backendId: config.id, account: email, wait: false, accelerator: 'T4', high_mem: true,
+      launch_profile: 'krea2', model_source: 'hf_direct', transport: 'ws_tunnel',
+    });
+    expect(adopted).toMatchObject({ phase: 'ready', runtime: 'Colab L4', model_source: 'hf_direct', transport: 'ws_tunnel' });
+    expect(JSON.stringify(adopted)).not.toMatch(/private-|proxy-private|access_token|refresh_token|xsrf_token|client_secret|runtimeProxyInfo|nbh/);
+    expect(await call('studio_colab_stop', { backendId: config.id, cancel_only: true }))
+      .toMatchObject({ phase: 'ready', endpoint: adopted.endpoint });
+    expect(await call('studio_colab_stop')).toMatchObject({ phase: 'idle' });
+    expect(mock.calls.filter(command => command === 'unassign')).toHaveLength(2);
+    expect(mock.calls).not.toContain('assign');
   } finally { await connection.close(); await server.close(); }
 }, 30000);

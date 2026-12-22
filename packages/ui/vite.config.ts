@@ -4,9 +4,9 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
-// Escape SDK identifiers, React diagnostics, and the editor's example placeholder.
+// Escape SDK identifiers, React diagnostics, and known Colab UI links/placeholders.
 // Escape the separators in JS literals so the offline HTML has no literal network URLs.
-const bundledIdentifiers = /\b(https?):\/\/(?=(?:www\.w3\.org\/|json-schema\.org\/|react\.dev\/errors\/|github\.com\/cfworker\b|\*\.example\.com|\[\$\{|colab\.research\.google\.com\/drive\/\.\.\.))/gi;
+const bundledIdentifiers = /\b(https?):\/\/(?=(?:www\.w3\.org\/|json-schema\.org\/|react\.dev\/errors\/|github\.com\/cfworker\b|\*\.example\.com|\[\$\{|colab\.research\.google\.com\/(?:drive\/\.\.\.|#create=true)))/gi;
 
 export default defineConfig({
   base: './',

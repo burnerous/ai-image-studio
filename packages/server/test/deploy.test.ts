@@ -131,7 +131,7 @@ it('deploys via setup and runs the relocated MCP bundle with its own app, covers
     expect(tools.map(({ name }) => name).sort()).toEqual([
       'studio_colab_state', 'studio_colab_save_rclone_config', 'studio_colab_begin_login',
       'studio_colab_complete_login', 'studio_colab_select_account', 'studio_colab_remove_account', 'studio_colab_start',
-      'studio_colab_continue_drive', 'studio_colab_restart_comfy', 'studio_colab_switch_transport', 'studio_colab_stop',
+      'studio_colab_adopt', 'studio_colab_continue_drive', 'studio_colab_restart_comfy', 'studio_colab_switch_transport', 'studio_colab_stop',
       'open_studio', 'get_studio_config', 'update_remote_inventory', 'studio_bootstrap',
       'studio_list_characters', 'studio_get_thumbnail', 'studio_save_style', 'studio_delete_style',
       'studio_save_workflow', 'studio_delete_workflow', 'studio_get_workflow', 'studio_save_engine',

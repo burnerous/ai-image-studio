@@ -20,6 +20,8 @@ export class ColabError extends Error {
   }
   declare readonly consent_url?: string;
   declare readonly xsrf_token?: string;
+  detected_gpus?: DirectBackend['accelerator'][];
+  can_adopt_web?: boolean;
 }
 
 export async function requestJson(fetcher: typeof fetch, url: string, options: RequestInit = {}, proxy?: string) {
@@ -59,13 +61,13 @@ export async function requestJson(fetcher: typeof fetch, url: string, options: R
 export class ColabProtocol {
   constructor(private store: ColabSecretStore, readonly email: string, private bridge: ColabBridge,
     private proxyUrl?: string, private fetcher: typeof fetch = fetch, private signal?: AbortSignal) {}
-  private async access() {
+  private async access(signal?: AbortSignal) {
     const data = await this.store.read();
     const account = data.accounts[this.email];
     if (!account) throw new ColabError('LOGIN_REQUIRED');
     if (account.expires_at > Date.now() + 60000) return account.access_token;
     const tokens = await this.bridge.run<{ access_token: string; refresh_token: string; expires_in: number }>('refresh-token',
-      { refresh_token: account.refresh_token, scopes: account.scopes }, { proxyUrl: this.proxyUrl, signal: this.signal });
+      { refresh_token: account.refresh_token, scopes: account.scopes }, { proxyUrl: this.proxyUrl, signal });
     protect(tokens.access_token, tokens.refresh_token);
     await this.store.update(current => {
       if (current.accounts[this.email]?.refresh_token !== account.refresh_token) throw new Error();
@@ -74,21 +76,36 @@ export class ColabProtocol {
     });
     return tokens.access_token;
   }
-  private async call<T>(command: string, params: Record<string, unknown> = {}, timeoutMs?: number) {
-    return this.bridge.run<T>(command, { access_token: await this.access(), ...params },
-      { proxyUrl: this.proxyUrl, signal: this.signal, ...(timeoutMs !== undefined && { timeoutMs }) });
+  private async call<T>(command: string, params: Record<string, unknown> = {}, timeoutMs?: number, signal?: AbortSignal) {
+    const combined = signal && this.signal ? AbortSignal.any([this.signal, signal]) : signal ?? this.signal;
+    if (combined?.aborted) throw new ColabError('ABORTED');
+    const access_token = await this.access(combined);
+    if (combined?.aborted) throw new ColabError('ABORTED');
+    return this.bridge.run<T>(command, { access_token, ...params },
+      { proxyUrl: this.proxyUrl, signal: combined, ...(timeoutMs !== undefined && { timeoutMs }) });
   }
-  async list() {
-    const data = await this.call<{ assignments: unknown }>('list-assignments');
+  async list(signal?: AbortSignal) {
+    const data = await this.call<{ assignments: unknown }>('list-assignments', {}, undefined, signal);
     const parsed = assignment.array().safeParse(data.assignments);
     if (!parsed.success) throw new ColabError('INVALID_ASSIGNMENTS');
     return parsed.data;
   }
   usage() { return this.call<{ balance: number; rate: number }>('usage'); }
-  async assign(config: DirectBackend) {
-    return assignment.parse(await this.call('assign', { accelerator: config.accelerator, high_mem: config.high_mem }, 240_000));
+  async assign(config: DirectBackend, signal?: AbortSignal) {
+    return assignment.parse(await this.call('assign', { accelerator: config.accelerator, high_mem: config.high_mem }, 240_000, signal));
   }
-  async unassign(endpoint: string) { await this.call('unassign', { endpoint }); }
+  async assignOnce(config: DirectBackend, nbh: string, signal?: AbortSignal) {
+    return assignment.parse(await this.call('assign', {
+      accelerator: config.accelerator, high_mem: config.high_mem, nbh, single_attempt: true,
+    }, 130_000, signal));
+  }
+  async reconcileAssign(config: DirectBackend, nbh: string, { cleanup = false, signal }: { cleanup?: boolean; signal?: AbortSignal } = {}) {
+    const data = await this.call('reconcile-assign', {
+      accelerator: config.accelerator, high_mem: config.high_mem, nbh, cleanup,
+    }, undefined, signal);
+    return z.union([z.object({ assignment: assignment.nullable() }), z.object({ cleaned_up: z.literal(true) })]).parse(data);
+  }
+  async unassign(endpoint: string, signal?: AbortSignal) { await this.call('unassign', { endpoint }, undefined, signal); }
   async drive(endpoint: string, propagate = false, xsrfToken?: string) {
     await this.call('drive-consent', { endpoint, propagate, ...(xsrfToken && { xsrf_token: xsrfToken }) });
   }

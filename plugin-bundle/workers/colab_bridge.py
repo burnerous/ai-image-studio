@@ -49,7 +49,7 @@ def error_detail(data, text):
         return None
     candidate = re.sub(r'\s+', ' ', candidate).strip()
     candidate = re.sub(r'bearer\s+[^\s"\',;]+', '[redacted]', candidate, flags=re.I)
-    candidate = re.sub(r'(?i)\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf|token|key|code_verifier|code|state)\b["\'\s+]*[:=][\s+]*(?:"[^"]*"|\'[^\']*\'|[^\s"\',;}]+)', '[redacted]', candidate)
+    candidate = re.sub(r'(?i)\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf(?:[_-]?token)?|nbh|token|key|code_verifier|code|state)\b["\'\s+]*[:=][\s+]*(?:"[^"]*"|\'[^\']*\'|[^\s"\',;}]+)', '[redacted]', candidate)
     candidate = re.sub(r'https?://([^\s?#]+)\?[^\s#]*', r'https://\1', candidate)
     candidate = re.sub(r'[^\s"\'<>@]+@[^\s"\'<>@]+', '[redacted]', candidate)
     return candidate[:160].strip() or None
@@ -118,7 +118,7 @@ class ControlPlane:
     def __init__(self, session, access_token):
         self.session = session
         self.headers = {'Accept': 'application/json', 'Authorization': f'Bearer {access_token}',
-                        'X-Colab-Client-Agent': 'ai-image-studio'}
+                        'X-Colab-Client-Agent': 'colab-cli'}
 
     def call(self, route, params=None, initial=None, multipart=False, timeout=30):
         headers = self.headers.copy()
@@ -127,7 +127,7 @@ class ControlPlane:
             if not initial.get('token'):
                 raise Failure('MISSING_XSRF')
             headers['X-Goog-Colab-Token'] = initial['token']
-            body = {'files': {'file_id': (None, 'empty.ipynb')}} if multipart else {'json': {}}
+            body = {'files': {'file_id': (None, 'empty.ipynb')}} if multipart else {'data': b'{}'}
         return request(self.session, 'https://colab.research.google.com/tun/m/' + route,
                        drive=route.startswith('credentials-propagation/'), headers=headers, timeout=timeout,
                        method='POST' if body else 'GET', params={'authuser': '0', **(params or {})}, **body)
@@ -141,19 +141,39 @@ class ControlPlane:
                 raise
         return {'unassigned': True}
 
-    def assign(self, accelerator, high_mem=False):
+    @staticmethod
+    def assign_params(accelerator, high_mem, nbh):
         if accelerator not in ('NONE', 'T4', 'L4', 'A100'):
             raise Failure('INVALID_ACCELERATOR')
-        params = {'nbh': str(uuid4()).replace('-', '_') + '........', 'variant': 'DEFAULT'}
+        if not isinstance(nbh, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{16,64}', nbh):
+            raise Failure('INVALID_NBH')
+        params = {'nbh': nbh, 'variant': 'DEFAULT'}
         if accelerator != 'NONE':
             params.update(variant='GPU', accelerator=accelerator)
         if high_mem and accelerator != 'L4':
             params['shape'] = 'hm'
+        return params
+
+    def reconcile_assign(self, accelerator, high_mem, nbh, cleanup=False):
+        data = self.call('assign', self.assign_params(accelerator, high_mem, nbh))
+        if not data.get('endpoint'):
+            return {'assignment': None}
+        if cleanup:
+            self.unassign(data['endpoint'])
+            return {'cleaned_up': True}
+        return {'assignment': assignment(data)}
+
+    def assign(self, accelerator, high_mem=False, nbh=None, single_attempt=False):
+        if nbh is None:
+            nbh = str(uuid4()).replace('-', '_') + '........'
+        params = self.assign_params(accelerator, high_mem, nbh)
         initial = self.call('assign', params)
         if initial.get('endpoint'):
             return assignment(initial)
         if not initial.get('token'):
             raise Failure('MISSING_XSRF')
+        if single_attempt:
+            return assignment(self.call('assign', params, initial, timeout=90))
         try:
             for attempt in range(len(ASSIGN_BACKOFFS) + 1):
                 try:
@@ -177,8 +197,7 @@ class ControlPlane:
                 with suppress(Failure):
                     found = self.call('assign', params)
                     if found.get('endpoint'):
-                        self.unassign(found['endpoint'])
-                        break
+                        return assignment(found)
             raise
 
     def drive(self, endpoint, propagate, xsrf_token=None):
@@ -259,7 +278,13 @@ def execute(command, payload):
         if command == 'list-assignments':
             return {'assignments': [assignment(item) for item in api.call('assignments')['assignments']]}
         if command == 'assign':
-            return api.assign(payload['accelerator'], payload.get('high_mem') is True)
+            if 'nbh' in payload and payload['nbh'] is None:
+                raise Failure('INVALID_NBH')
+            return api.assign(payload['accelerator'], payload.get('high_mem') is True,
+                              payload.get('nbh'), payload.get('single_attempt') is True)
+        if command == 'reconcile-assign':
+            return api.reconcile_assign(payload['accelerator'], payload.get('high_mem') is True,
+                                        payload.get('nbh'), payload.get('cleanup') is True)
         if command == 'unassign':
             return api.unassign(payload['endpoint'])
         if command == 'drive-consent':

@@ -14,7 +14,7 @@ const uri = 'ui://ai-image-studio/app.html';
 const appOnly = [
   'studio_colab_state', 'studio_colab_save_rclone_config', 'studio_colab_begin_login',
   'studio_colab_complete_login', 'studio_colab_select_account', 'studio_colab_remove_account', 'studio_colab_start',
-  'studio_colab_continue_drive', 'studio_colab_restart_comfy', 'studio_colab_switch_transport', 'studio_colab_stop',
+  'studio_colab_adopt', 'studio_colab_continue_drive', 'studio_colab_restart_comfy', 'studio_colab_switch_transport', 'studio_colab_stop',
   'studio_bootstrap', 'studio_list_characters', 'studio_get_thumbnail', 'studio_save_style', 'studio_delete_style',
   'studio_save_workflow', 'studio_delete_workflow', 'studio_inspect_comfy_api', 'studio_import_comfy_api',
   'studio_save_engine', 'studio_delete_engine', 'studio_save_backend', 'studio_delete_backend',

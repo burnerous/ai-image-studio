@@ -7,7 +7,7 @@ import type { Backend } from '../schema.js';
 import { createBridge } from './bridge.js';
 import { ColabLogin } from './login.js';
 import { bootstrap, launch, readWatchdog, resumeWatchdog, startTunnel, stopComfy, stopTunnel } from './profiles.js';
-import { ColabError, ColabProtocol, type DirectBackend, type JupyterSession } from './protocol.js';
+import { ColabError, ColabProtocol, type Assignment, type DirectBackend, type JupyterSession } from './protocol.js';
 import { ColabSecretStore, redactSecrets } from './secrets.js';
 import { createUvColabBridge, type ColabBridge } from './bridge-cli.js';
 
@@ -16,10 +16,19 @@ export function bridgeMessage(code: string) {
   if (code === 'BRIDGE_MISSING') return '缺少 workers/colab_bridge.py，请重新安装完整的 Studio 插件。';
 }
 
-function formatColabError(code: string, status: number, detail: string, accelerator: DirectBackend['accelerator'], lastCellError?: string) {
+function formatColabError(code: string, status: number, detail: string, accelerator: DirectBackend['accelerator'], lastCellError?: string, detected?: DirectBackend['accelerator'][]) {
   const bridged = bridgeMessage(code);
   if (bridged) return bridged;
-  if (code === 'GPU_MISMATCH') return 'Existing runtime does not match the requested GPU. Choose explicitly.';
+  if (code === 'GPU_MISMATCH' || code === 'AMBIGUOUS_RUNTIME') {
+    const found = detected?.length ? detected.map(gpuLabel).join('、') : '未知型号';
+    if (code === 'AMBIGUOUS_RUNTIME') return `检测到多个运行时（${found}），无法确定要接管的笔记本。请选择仅有一个运行时的型号，或在 Colab 中关闭多余的运行时。`;
+    return `检测到运行中的 ${found}，与所选的 ${gpuLabel(accelerator)} 不匹配。请直接接管已有运行时，或先在 Colab 中停止它再重试。`;
+  }
+  if (code === 'UNKNOWN_ACCELERATOR') return '无法识别运行时的加速器型号，已取消接管。请在 Colab 网页中检查运行时类型。';
+  if (code === 'RUNTIME_MISSING') return '找不到所选账号和型号的运行时。请在 Colab 网页中确认它仍在运行。';
+  if (code === 'WEB_RUNTIME_TIMEOUT') return '等待网页开卡超时。请确认网页使用同一 Google 账号，选择 GPU 并点击「连接」，再试「网页开卡并接管」。';
+  if (code === 'CONNECTION_FAILED') return '无法连接 Colab，请检查网络或代理设置。';
+  if (code === 'BRIDGE_TIMEOUT') return '等待 Colab 响应超时。';
   if (code === 'CELL_FAILED' && lastCellError) return `Colab cell failed: ${redactSecrets(lastCellError).slice(0, 180)}`;
   if (code === 'STOP_FIRST') return '请先停止当前 Colab 实例，再切换账号或运行设置。';
   if (code === 'TOO_MANY_ACTIVE_RUNTIMES') return 'Stop another runtime or select a different account.';
@@ -38,21 +47,62 @@ function formatColabError(code: string, status: number, detail: string, accelera
 }
 
 export type { DirectBackend } from './protocol.js';
-export type ColabPhase = 'idle' | 'authorizing' | 'assigning' | 'attaching' | 'bootstrapping' | 'needs_drive_consent' | 'ready' | 'stopping' | 'error';
+export type ColabPhase = 'idle' | 'authorizing' | 'assigning' | 'waiting_web_runtime' | 'attaching' | 'bootstrapping' | 'needs_drive_consent' | 'ready' | 'stopping' | 'error';
 export type DriveMode = 'retry_drive' | 'fallback_rclone' | 'fallback_hf';
 export type ColabStartOptions = Partial<Pick<DirectBackend, 'accelerator' | 'high_mem' | 'launch_profile' | 'model_source' | 'transport'>> & { account?: string };
-export type ColabActionableError = { code: string; message: string; retry_with_gpus?: DirectBackend['accelerator'][]; retry_with_accounts?: string[] };
+export type ColabActionableError = {
+  code: string; message: string; retry_with_gpus?: DirectBackend['accelerator'][]; retry_with_accounts?: string[];
+  detected_gpus?: DirectBackend['accelerator'][]; detected_account?: string; can_adopt_web?: boolean;
+};
+export type ColabAssignProgress = {
+  mode: 'headless' | 'web_wait'; attempt: number; max_attempts: number; elapsed_sec: number;
+  next_retry_in_sec?: number; last_status?: number; detail?: string;
+};
 export type ColabStateSnapshot = {
   backendId: string; phase: ColabPhase; logs: string[]; accounts: string[]; active_account?: string;
   uv_available: boolean; uv_install_command?: string; bridge_preparing?: boolean;
   has_rclone_config: boolean; endpoint?: string; consent_url?: string;
-  actionable_error?: ColabActionableError; runtime?: string; balance?: number; burn_rate?: number;
+  actionable_error?: ColabActionableError; assign_progress?: ColabAssignProgress; runtime?: string; balance?: number; burn_rate?: number;
   transport?: DirectBackend['transport']; model_source?: DirectBackend['model_source'];
 };
 export type ColabReconnectOptions = { renewMs?: number; retryDelaysMs?: number[] };
 const DEFAULT_RENEW_MS = 45 * 60 * 1000;
 const DEFAULT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
+const DEFAULT_ASSIGN_POLICY = {
+  maxAttempts: 8, maxDurationMs: 180_000, backoffsMs: [4_000, 8_000, 14_000, 20_000, 25_000],
+  jitterRatio: 0.2, webPollIntervalMs: 3_000, webWaitTimeoutMs: 300_000, webProbeExpiryMs: 15_000,
+  cleanupBackoffsMs: [0, 500, 1_500], cleanupTimeoutMs: 10_000,
+};
+export type ColabAssignPolicy = typeof DEFAULT_ASSIGN_POLICY;
+type Accelerator = DirectBackend['accelerator'];
+type ConnectMode = 'start' | 'refresh' | 'web' | 'adopt_only';
+const gpuLabel = (gpu: Accelerator) => gpu === 'NONE' ? 'CPU' : gpu;
+function gpu(item: Assignment) {
+  return item.accelerator || (item.variant === 'GPU' || item.variant === 1 ? 'UNKNOWN' : 'NONE');
+}
+function isAccelerator(value: string): value is Accelerator {
+  return ['NONE', 'T4', 'L4', 'A100'].includes(value);
+}
+function pickWebRuntime(active: Assignment[], preferred: Accelerator | undefined, exact: boolean) {
+  const matches = active.filter(item => gpu(item) === preferred);
+  if (matches.length === 1) return matches[0];
+  if (exact && !matches.length) throw new ColabError('RUNTIME_MISSING');
+  if (active.length > 1) throw mismatch(active, 'AMBIGUOUS_RUNTIME');
+  if (active.length && !isAccelerator(gpu(active[0]))) throw new ColabError('UNKNOWN_ACCELERATOR');
+  return active[0];
+}
+function mismatch(active: Assignment[], code = 'GPU_MISMATCH') {
+  const error = new ColabError(code);
+  error.detected_gpus = [...new Set(active.map(gpu).filter(isAccelerator))];
+  return error;
+}
+function retryable(error: unknown): error is ColabError {
+  return error instanceof ColabError && (error.code === 'CONNECTION_FAILED' || error.code === 'BRIDGE_TIMEOUT'
+    || (error.code === 'REQUEST_FAILED' && [408, 502, 503, 504].includes(error.status)));
+}
 type Runtime = {
+  startupAbort?: AbortController; assignProgress?: ColabAssignProgress; assignStartedAt?: number; retryAt?: number;
+  probeExpiresAt?: number;
   lastCellError?: string;
   driveToken?: string;
   id: string; phase: ColabPhase; logs: string[]; base: DirectBackend; config: DirectBackend;
@@ -64,16 +114,21 @@ type Runtime = {
 export class ColabRuntimeManager extends ColabLogin {
   private runtimes = new Map<string, Runtime>();
   private tails = new Map<string, Promise<unknown>>();
+  private acquisitionGen = new Map<string, number>();
+  private requestOrder: Promise<unknown> = Promise.resolve();
+  private releasing = new Set<string>();
   private stopping = new Set<string>();
   private lifetime = new AbortController();
   private preparing = false;
   private readonly renewMs: number;
   private readonly retryDelaysMs: number[];
+  private readonly assignPolicy: ColabAssignPolicy;
   constructor(private store: StudioStore, private fetcher: typeof fetch = fetch, secrets = new ColabSecretStore(store.dataDir),
-    bridge: ColabBridge = createUvColabBridge(), reconnect: ColabReconnectOptions = {}) {
+    bridge: ColabBridge = createUvColabBridge(), reconnect: ColabReconnectOptions = {}, assignPolicy: Partial<ColabAssignPolicy> = {}) {
     super(secrets, bridge);
     this.renewMs = reconnect.renewMs ?? DEFAULT_RENEW_MS;
     this.retryDelaysMs = reconnect.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+    this.assignPolicy = { ...DEFAULT_ASSIGN_POLICY, ...assignPolicy };
   }
   override async beginLogin(includeDrive = true, backendId?: string) {
     const backend = await this.backend(backendId);
@@ -117,15 +172,26 @@ export class ColabRuntimeManager extends ColabLogin {
   async state(backendId?: string): Promise<ColabStateSnapshot> {
     const backend = await this.backend(backendId);
     const runtime = this.runtimes.get(backend.id);
+    if (runtime?.phase === 'waiting_web_runtime' && !runtime.vm && !runtime.startupAbort && !this.tails.has(runtime.id)
+        && runtime.probeExpiresAt !== undefined && performance.now() >= runtime.probeExpiresAt) {
+      runtime.api = undefined;
+      await this.phase(runtime, 'idle');
+    }
     const data = await this.secrets.read();
     const uv = await this.bridge.checkUv();
     const phase = runtime?.phase ?? 'idle';
     return { backendId: backend.id, phase: this.authorizing && phase === 'idle' ? 'authorizing' : phase,
-      logs: [...(runtime?.logs ?? [])], accounts: Object.keys(data.accounts), active_account: runtime?.vm ? runtime.api?.email : data.active_account,
+      logs: [...(runtime?.logs ?? [])], accounts: Object.keys(data.accounts),
+      active_account: runtime?.vm || runtime?.assignProgress ? runtime.api?.email : data.active_account,
       uv_available: uv.available, uv_install_command: uv.available ? undefined : uv.installCommand,
       bridge_preparing: this.preparing, has_rclone_config: Boolean(data.rclone_config),
       endpoint: this.activeEndpoints([backend])[backend.id], consent_url: phase === 'needs_drive_consent' ? runtime?.consent : undefined,
       actionable_error: runtime?.error, runtime: runtime?.vm ? `Colab ${runtime.config.accelerator}` : undefined,
+      assign_progress: runtime?.assignProgress && {
+        ...runtime.assignProgress,
+        ...(runtime.assignStartedAt !== undefined && { elapsed_sec: Math.floor((performance.now() - runtime.assignStartedAt) / 1000) }),
+        ...(runtime.retryAt !== undefined && { next_retry_in_sec: Math.max(0, Math.ceil((runtime.retryAt - performance.now()) / 1000)) }),
+      },
       balance: runtime?.balance, burn_rate: runtime?.rate, transport: runtime?.config.transport, model_source: runtime?.config.model_source };
   }
   async snapshot(id?: string) {
@@ -142,6 +208,11 @@ export class ColabRuntimeManager extends ColabLogin {
   }
   private async phase(runtime: Runtime, phase: ColabPhase) {
     runtime.phase = phase;
+    runtime.probeExpiresAt = undefined;
+    if (phase !== 'assigning' && phase !== 'waiting_web_runtime') {
+      runtime.assignProgress = undefined;
+      runtime.assignStartedAt = runtime.retryAt = undefined;
+    }
     this.log(runtime, phase);
     const status = phase === 'idle' ? 'stopped' : phase === 'ready' || phase === 'error' ? phase : 'starting';
     const label = `Colab ${runtime.config.accelerator}`;
@@ -154,11 +225,24 @@ export class ColabRuntimeManager extends ColabLogin {
         updated_at: new Date().toISOString() };
     });
   }
-  private async operate(id: string | undefined, work: (runtime: Runtime, backend: DirectBackend) => Promise<void>) {
-    const key = (await this.backend(id)).id;
+  private registerRequest(backendId?: string) {
+    // Resolve the default backend in request order. Concurrent registry reads can finish out of order.
+    // Only registration is shared. Each backend has its own operation queue.
+    const request = this.requestOrder.then(async () => {
+      const id = backendId ?? (await this.backend()).id;
+      const generation = (this.acquisitionGen.get(id) ?? 0) + 1;
+      this.acquisitionGen.set(id, generation);
+      return { id, generation };
+    });
+    this.requestOrder = request.catch(() => undefined);
+    return request;
+  }
+  private async operate(id: string | undefined, work: (runtime: Runtime, backend: DirectBackend) => Promise<void>, generation?: number) {
+    const key = id ?? (await this.backend()).id;
     const task = (this.tails.get(key) ?? Promise.resolve()).then(async () => {
       this.lifetime.signal.throwIfAborted();
       const backend = await this.backend(key);
+      if (generation !== undefined && this.acquisitionGen.get(key) !== generation) return this.state(key);
       const runtime: Runtime = this.runtimes.get(backend.id) ?? { id: backend.id, base: backend, config: backend, phase: 'idle', logs: [] };
       this.runtimes.set(runtime.id, runtime);
       runtime.error = undefined;
@@ -175,7 +259,12 @@ export class ColabRuntimeManager extends ColabLogin {
           const detail = error instanceof ColabError && error.detail ? redactSecrets(error.detail).trim().slice(0, 160) : '';
           this.log(runtime, `${runtime.phase}: ${code}${status ? ` (HTTP ${status})` : ''}${detail ? ` — ${detail}` : ''}`);
           const accounts = Object.keys((await this.secrets.read()).accounts).filter(email => email !== runtime.api?.email);
-          runtime.error = { code, message: formatColabError(code, status, detail, runtime.config.accelerator, runtime.lastCellError),
+          const detected = error instanceof ColabError ? error.detected_gpus : undefined;
+          const canAdopt = error instanceof ColabError && error.can_adopt_web;
+          let message = formatColabError(code, status, detail, runtime.config.accelerator, runtime.lastCellError, detected);
+          if (canAdopt && code !== 'WEB_RUNTIME_TIMEOUT') message += ' Google 的 /tun/m/assign 在分配 L4/A100 时常返回 HTTP 503，建议改用「网页开卡并接管」。';
+          runtime.error = { code, message, ...(detected && { detected_gpus: detected, detected_account: runtime.api?.email }),
+            ...(canAdopt && { can_adopt_web: true }),
             retry_with_gpus: (['L4', 'T4', 'A100', 'NONE'] as const).filter(gpu => gpu !== runtime.config.accelerator), retry_with_accounts: accounts };
           if (runtime.phase !== 'ready' && runtime.phase !== 'needs_drive_consent') await this.phase(runtime, 'error');
         }
@@ -187,50 +276,212 @@ export class ColabRuntimeManager extends ColabLogin {
     try { return await task; }
     finally { if (this.tails.get(key) === tail) this.tails.delete(key); }
   }
-  start(backendId?: string, options: ColabStartOptions = {}) {
-    return this.connect(backendId, options, false);
+  async start(backendId?: string, options: ColabStartOptions = {}) {
+    const { id, generation } = await this.registerRequest(backendId);
+    return this.connect(id, options, 'start', generation);
   }
-  refresh(backendId?: string) { return this.connect(backendId, {}, true); }
-  private async discover(runtime: Runtime, api: ColabProtocol, refresh: boolean) {
+  refresh(backendId?: string) { return this.connect(backendId, {}, 'refresh'); }
+  async adoptWebRuntime(backendId?: string, { wait = true, adopt_only = false, ...options }: ColabStartOptions & { wait?: boolean; adopt_only?: boolean } = {}) {
+    const { id, generation } = await this.registerRequest(backendId);
+    const pending = this.runtimes.get(id);
+    if (pending?.vm) {
+      return { ...await this.state(id), actionable_error: { code: 'STOP_FIRST',
+        message: formatColabError('STOP_FIRST', 0, '', pending.config.accelerator) } };
+    }
+    // Interrupt acquisition before queuing behind it. A switch must leave late VMs available to list().
+    pending?.startupAbort?.abort('web');
+    return this.connect(id, options, adopt_only ? 'adopt_only' : 'web', generation, wait);
+  }
+  private async assignHeadless(runtime: Runtime, api: ColabProtocol, signal: AbortSignal) {
+    const { maxAttempts, maxDurationMs, backoffsMs, jitterRatio } = this.assignPolicy;
+    const { config } = runtime;
+    const nbh = randomUUID().replaceAll('-', '_') + '........';
+    const claim = (vm: Assignment) => this.withAssignmentLock(() => this.claim(runtime, vm, signal, false));
+    await this.phase(runtime, 'assigning');
+    const start = runtime.assignStartedAt = performance.now();
+    const remaining = () => maxDurationMs - (performance.now() - start);
+    const deadline = AbortSignal.timeout(maxDurationMs);
+    const attemptSignal = AbortSignal.any([signal, deadline]);
+    let last: ColabError | undefined;
+    const reconcile = async () => {
+      try {
+        const result = await api.reconcileAssign(config, nbh, { signal });
+        return 'assignment' in result ? result.assignment : null;
+      } catch (error) {
+        if (!retryable(error)) throw error;
+        this.log(runtime, `reconcile-assign: ${error.code}${error.status ? ` (HTTP ${error.status})` : ''}`);
+      }
+    };
+    let attempted = false;
+    try {
+      for (let attempt = 1; attempt <= maxAttempts && remaining() > 0 && !deadline.aborted; attempt++) {
+        signal.throwIfAborted();
+        runtime.assignProgress = { mode: 'headless', attempt, max_attempts: maxAttempts, elapsed_sec: 0,
+          ...(last?.status && { last_status: last.status }) };
+        this.log(runtime, `assigning: attempt ${attempt}/${maxAttempts}`);
+        try {
+          attempted = true;
+          const assigned = await api.assignOnce(config, nbh, attemptSignal);
+          return await claim(assigned);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (retryable(error)) last = error;
+          else if (deadline.aborted && error instanceof ColabError && error.code === 'ABORTED') last = new ColabError('BRIDGE_TIMEOUT');
+          else throw error;
+        }
+        runtime.assignProgress.last_status = last.status || undefined;
+        const found = await reconcile();
+        if (found) return await claim(found);
+        if (attempt >= maxAttempts || remaining() <= 0) break;
+        const base = backoffsMs[Math.min(attempt - 1, backoffsMs.length - 1)] ?? 0;
+        const delay = Math.min(remaining(), Math.round(base * (1 + jitterRatio * (2 * Math.random() - 1))));
+        runtime.retryAt = performance.now() + delay;
+        this.log(runtime, `assigning: ${last.status ? `HTTP ${last.status}` : last.code}, retry in ${Math.ceil(delay / 1000)}s`);
+        await sleep(delay, undefined, { signal });
+        runtime.retryAt = undefined;
+        const late = await reconcile();
+        if (late) return await claim(late);
+      }
+      last ??= new ColabError('BRIDGE_TIMEOUT');
+      if (last.status !== 408) last.can_adopt_web = true;
+      throw last;
+    } finally {
+      runtime.retryAt = undefined;
+      if (attempted && signal.reason === 'stop' && !runtime.vm) await this.cleanupCancelledAssignment(runtime, api, nbh);
+    }
+  }
+  private async withAssignmentLock<T>(work: () => T | Promise<T>): Promise<T> {
     const path = join(this.store.dataDir, '.colab-assignment.lock');
     const lock = await acquireLock(path);
     try {
       await lock.writeFile(`${process.pid}\n`);
-      const active = await api.list();
-      if (this.stopping.has(runtime.id)) return;
-      const gpu = (item: typeof active[number]) => item.accelerator || (item.variant === 'GPU' || item.variant === 1 ? 'UNKNOWN' : 'NONE');
-      let vm = active.find(item => runtime.vm ? item.endpoint === runtime.vm : gpu(item) === runtime.config.accelerator);
-      if (!vm && active.length) throw new ColabError('GPU_MISMATCH');
-      if (!vm && runtime.vm) throw new ColabError('RUNTIME_MISSING');
-      if (!vm && refresh) return;
-      if (!vm) {
-        await this.phase(runtime, 'assigning');
-        if (this.stopping.has(runtime.id)) return;
-        this.lifetime.signal.throwIfAborted();
-        vm = await api.assign(runtime.config);
-      }
-      if ([...this.runtimes.values()].some(other => other !== runtime && other.vm === vm.endpoint)) throw new ColabError('ALREADY_ATTACHED');
-      runtime.vm = vm.endpoint;
-      if (gpu(vm) !== runtime.config.accelerator) throw new ColabError('GPU_MISMATCH');
-      return vm;
+      return await work();
     } finally { await lock.close(); await rm(path, { force: true }); }
   }
-  private connect(id: string | undefined, options: ColabStartOptions, refresh: boolean) {
+  private async cleanupCancelledAssignment(runtime: Runtime, api: ColabProtocol, nbh: string) {
+    // Stay on this backend's queue until the last lookup/release settles, using a fresh, bounded signal.
+    const { cleanupBackoffsMs, cleanupTimeoutMs } = this.assignPolicy;
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(cleanupTimeoutMs)]);
+    for (const delay of cleanupBackoffsMs) {
+      try {
+        if (delay) await sleep(delay, undefined, { signal });
+        const result = await api.reconcileAssign(runtime.config, nbh, { signal });
+        if (!('assignment' in result) || !result.assignment) continue;
+        const { endpoint } = result.assignment;
+        const reserved = await this.withAssignmentLock(() => {
+          signal.throwIfAborted();
+          if (this.releasing.has(endpoint) || [...this.runtimes.values()].some(other => other.vm === endpoint)) return false;
+          this.releasing.add(endpoint);
+          return true;
+        });
+        if (!reserved) return;
+        try { await api.unassign(endpoint, signal); }
+        finally { this.releasing.delete(endpoint); }
+        return;
+      } catch (error) {
+        this.log(runtime, 'reconcile-assign: cleanup failed');
+        if (signal.aborted || !retryable(error)) return;
+      }
+    }
+  }
+  private claim(runtime: Runtime, vm: Assignment, signal: AbortSignal, web: boolean) {
+    signal.throwIfAborted();
+    if (this.releasing.has(vm.endpoint) || [...this.runtimes.values()].some(other => other !== runtime && other.vm === vm.endpoint)) {
+      throw new ColabError('ALREADY_ATTACHED');
+    }
+    const actual = gpu(vm);
+    if (web) {
+      if (!isAccelerator(actual)) throw new ColabError('UNKNOWN_ACCELERATOR');
+      runtime.config.accelerator = actual;
+      this.log(runtime, `adopted_web_runtime: ${actual}（可关闭网页标签，停止算力/空闲超时将自动释放）`);
+    }
+    runtime.vm = vm.endpoint;
+    if (!web && actual !== runtime.config.accelerator) throw mismatch([vm]);
+    return vm;
+  }
+  private async discover(runtime: Runtime, api: ColabProtocol, mode: ConnectMode, signal: AbortSignal, preferred?: Accelerator) {
+    const existing = await this.withAssignmentLock(async () => {
+      const active = await api.list(signal);
+      signal.throwIfAborted();
+      if (mode === 'web' || mode === 'adopt_only') {
+        const vm = pickWebRuntime(active, preferred, mode === 'adopt_only');
+        return vm && this.claim(runtime, vm, signal, true);
+      }
+      const vm = active.find(item => runtime.vm ? item.endpoint === runtime.vm : gpu(item) === runtime.config.accelerator);
+      if (vm) return this.claim(runtime, vm, signal, false);
+      if (active.length) throw mismatch(active);
+      if (runtime.vm) throw new ColabError('RUNTIME_MISSING');
+    });
+    if (existing || mode !== 'start') return existing;
+    signal.throwIfAborted();
+    return this.assignHeadless(runtime, api, signal);
+  }
+  private async waitForWeb(runtime: Runtime, api: ColabProtocol, signal: AbortSignal, preferred: Accelerator | undefined, wait: boolean) {
+    const { webPollIntervalMs, webWaitTimeoutMs } = this.assignPolicy;
+    if (!wait) {
+      const vm = await this.discover(runtime, api, 'web', signal, preferred);
+      if (vm) return vm;
+    }
+    runtime.assignProgress = { mode: 'web_wait', attempt: 0, max_attempts: 0, elapsed_sec: 0 };
+    runtime.assignStartedAt = undefined;
+    await this.phase(runtime, 'waiting_web_runtime');
+    if (!wait) {
+      runtime.probeExpiresAt = performance.now() + this.assignPolicy.webProbeExpiryMs;
+      return;
+    }
+    runtime.assignStartedAt = performance.now();
+    const timeout = AbortSignal.timeout(webWaitTimeoutMs);
+    const poll = AbortSignal.any([signal, timeout]);
+    try {
+      while (!poll.aborted) {
+        runtime.assignProgress.attempt++;
+        // Release the assignment lock between polls so other backends can still start.
+        try {
+          const vm = await this.discover(runtime, api, 'web', poll, preferred);
+          if (vm) return vm;
+        } catch (error) {
+          if (!retryable(error)) throw error;
+          this.log(runtime, `waiting_web_runtime: ${error.status ? `HTTP ${error.status}` : error.code}`);
+        }
+        await sleep(webPollIntervalMs, undefined, { signal: poll });
+      }
+    } catch (error) {
+      if (!timeout.aborted) throw error;
+    }
+    signal.throwIfAborted();
+    const error = new ColabError('WEB_RUNTIME_TIMEOUT');
+    error.can_adopt_web = true;
+    throw error;
+  }
+  private connect(id: string | undefined, options: ColabStartOptions, mode: ConnectMode, generation?: number, wait = true) {
     return this.operate(id, async (runtime, backend) => {
       if (!backend.enabled) throw new ColabError('BACKEND_DISABLED');
-      const data = await this.secrets.read();
-      const { account, ...overrides } = options;
-      const email = account ?? data.active_account;
-      if (!email || !data.accounts[email]) throw new ColabError('LOGIN_REQUIRED');
-      if (runtime.vm && runtime.api?.email !== email) throw new ColabError('STOP_FIRST');
-      if (runtime.phase === 'ready' || runtime.phase === 'needs_drive_consent') {
-        if (!sameBackendEndpoint(runtime.base, backend) || Object.entries(overrides).some(([key, value]) => runtime.config[key as keyof DirectBackend] !== value)) throw new ColabError('STOP_FIRST');
-        return;
-      }
-      runtime.base = backend;
-      runtime.config = { ...backend, ...overrides };
-      const api = runtime.api = new ColabProtocol(this.secrets, email, this.bridge, backend.proxy_url, this.fetcher, this.lifetime.signal);
-      const vm = await this.discover(runtime, api, refresh);
+      if (this.stopping.has(runtime.id)) return;
+      if ((mode === 'web' || mode === 'adopt_only') && runtime.vm) throw new ColabError('STOP_FIRST');
+      const startup = runtime.startupAbort = new AbortController();
+      const signal = AbortSignal.any([this.lifetime.signal, startup.signal]);
+      let api: ColabProtocol;
+      let vm: Assignment | undefined;
+      try {
+        const data = await this.secrets.read();
+        signal.throwIfAborted();
+        const { account, ...overrides } = options;
+        const email = account ?? data.active_account;
+        if (!email || !data.accounts[email]) throw new ColabError('LOGIN_REQUIRED');
+        if (runtime.vm && runtime.api?.email !== email) throw new ColabError('STOP_FIRST');
+        if (runtime.phase === 'ready' || runtime.phase === 'needs_drive_consent') {
+          if (!sameBackendEndpoint(runtime.base, backend) || Object.entries(overrides).some(([key, value]) => runtime.config[key as keyof DirectBackend] !== value)) throw new ColabError('STOP_FIRST');
+          return;
+        }
+        runtime.base = backend;
+        runtime.config = { ...backend, ...overrides };
+        api = runtime.api = new ColabProtocol(this.secrets, email, this.bridge, backend.proxy_url, this.fetcher, this.lifetime.signal);
+        vm = mode === 'web' ? await this.waitForWeb(runtime, api, signal, options.accelerator, wait)
+          : await this.discover(runtime, api, mode, signal, runtime.config.accelerator);
+      } catch (error) {
+        if (startup.signal.aborted) return;
+        throw error;
+      } finally { runtime.startupAbort = undefined; }
       if (!vm || this.stopping.has(runtime.id)) return;
       await this.phase(runtime, 'attaching');
       const usage = await api.usage().catch(() => undefined);
@@ -242,7 +493,7 @@ export class ColabRuntimeManager extends ColabLogin {
       const session = await api.attach(vm, backend.proxy_url, this.lifetime.signal);
       if (this.lifetime.signal.aborted || this.stopping.has(runtime.id)) { session.close(); return; }
       this.bindSession(runtime, session);
-      if (refresh) {
+      if (mode === 'refresh') {
         await session.execute("import urllib.request\nwith urllib.request.urlopen('http://127.0.0.1:8188/system_stats',timeout=5) as result: result.read(1)");
         const minutes = runtime.config.idle_shutdown_minutes;
         if (minutes) {
@@ -255,7 +506,7 @@ export class ColabRuntimeManager extends ColabLogin {
         }
         await this.transport(runtime, runtime.config.transport);
       } else await this.boot(runtime);
-    });
+    }, generation);
   }
   private async boot(runtime: Runtime, restart = false) {
     runtime.lastCellError = undefined;
@@ -443,10 +694,23 @@ if marker.exists() and 'STUDIO_IDLE_SHUTDOWN${launchId}' in marker.read_text(): 
       await this.transport(runtime, mode);
     });
   }
-  async stopRuntime(id?: string) {
-    const backend = await this.backend(id);
+  async stopRuntime(id?: string, { cancelOnly = false }: { cancelOnly?: boolean } = {}) {
+    const backend = await this.registerRequest(id);
     const pending = this.runtimes.get(backend.id);
+    if (cancelOnly) {
+      // A stale "cancel wait" click must never interrupt attachment or release a claimed VM.
+      if (!pending || pending.vm || (!pending.startupAbort && pending.phase !== 'assigning' && pending.phase !== 'waiting_web_runtime')) {
+        return this.state(backend.id);
+      }
+      pending.startupAbort?.abort('stop');
+      return this.operate(backend.id, async runtime => {
+        if (runtime.vm || (runtime.phase !== 'assigning' && runtime.phase !== 'waiting_web_runtime')) return;
+        runtime.api = undefined;
+        await this.phase(runtime, 'idle');
+      });
+    }
     this.stopping.add(backend.id);
+    pending?.startupAbort?.abort('stop');
     if (pending?.phase === 'bootstrapping' || pending?.phase === 'attaching') pending.session?.close();
     return this.operate(backend.id, async runtime => {
       this.stopping.delete(backend.id);

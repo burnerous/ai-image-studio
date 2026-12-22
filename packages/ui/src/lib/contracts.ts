@@ -1,6 +1,6 @@
 import type { inspectComfyApi } from '../../../server/src/comfy.js';
 import type { ColabStartOptions, ColabStateSnapshot, DriveMode, DirectBackend } from '../../../server/src/colab/manager.js';
-export type { ColabActionableError, ColabPhase, ColabStartOptions, ColabStateSnapshot, DriveMode, DirectBackend } from '../../../server/src/colab/manager.js';
+export type { ColabActionableError, ColabAssignProgress, ColabPhase, ColabStartOptions, ColabStateSnapshot, DriveMode, DirectBackend } from '../../../server/src/colab/manager.js';
 import type { HttpProbeResult } from '../../../server/src/probe.js';
 import type { CharacterEntry, getGalleryMeta, scanGallery } from '../../../server/src/scanners.js';
 import type {
@@ -78,10 +78,11 @@ export interface StudioTools {
   studio_colab_select_account: [Account, Confirmed];
   studio_colab_remove_account: [Account, Confirmed];
   studio_colab_start: [ColabTarget & ColabStartOptions, ColabStateSnapshot];
+  studio_colab_adopt: [ColabTarget & ColabStartOptions & { wait?: boolean; adopt_only?: boolean }, ColabStateSnapshot];
   studio_colab_continue_drive: [ColabTarget & { mode: DriveMode }, ColabStateSnapshot];
   studio_colab_restart_comfy: [ColabTarget, ColabStateSnapshot];
   studio_colab_switch_transport: [ColabTarget & { transport: DirectBackend['transport'] }, ColabStateSnapshot];
-  studio_colab_stop: [ColabTarget, ColabStateSnapshot];
+  studio_colab_stop: [ColabTarget & { cancel_only?: boolean }, ColabStateSnapshot];
   open_studio: [{ backendId?: string }, { schema_version: 1; active_backend: Backend; counts: Counts; health: StudioHealth }];
   studio_bootstrap: [Empty, StudioBootstrap];
   studio_probe_backend: [{ backendId?: string }, ProbeResponse];

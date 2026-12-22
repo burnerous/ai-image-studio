@@ -116,7 +116,10 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(post['params'].get('shape'), None if accelerator == 'L4' else 'hm')
             self.assertEqual(post['params']['variant'], 'DEFAULT' if accelerator == 'NONE' else 'GPU')
             self.assertEqual(post['headers']['X-Goog-Colab-Token'], 'xsrf')
-            self.assertEqual(post['json'], {})
+            for call in (first, post):
+                self.assertEqual(call['headers']['X-Colab-Client-Agent'], 'colab-cli')
+            self.assertEqual(post['data'], b'{}')
+            self.assertNotIn('json', post)
         self.request.reset_mock()
         self.request.side_effect = [response({'token': 'xsrf'}), response({}, 412)]
         self.assertEqual(self.invoke('assign', dict(access_token='access', accelerator='T4')),
@@ -135,6 +138,12 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('BAD_REQUEST', result['detail'])
         self.assertNotRegex(result['detail'], r'test@example\.org|secret123')
 
+    def test_assignment_identifiers_are_redacted_in_errors(self):
+        detail = 'busy xsrf_token=private1 xsrf-token=private2 xsrfToken=private3 nbh=private4'
+        self.request.return_value = response({'error': detail}, 400)
+        result = self.invoke('usage', {'access_token': 'access'})
+        self.assertEqual(result['detail'], 'busy ' + ' '.join(['[redacted]'] * 4))
+
     @patch.object(bridge, 'ASSIGN_BACKOFFS', (0, 0, 0))
     def test_assign_retries_with_fresh_token_and_adopts_late_endpoint(self):
         self.request.side_effect = [response({'token': 'first'}), TimeoutError(), response({'token': 'second'}),
@@ -147,15 +156,52 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len({call['params']['nbh'] for call in calls}), 1)
 
     @patch.object(bridge, 'ASSIGN_BACKOFFS', (0, 0, 0))
-    def test_exhausted_retries_release_only_original_assignment(self):
+    def test_exhausted_retries_adopt_late_assignment_without_unassign(self):
         self.request.side_effect = [response({'token': 'xsrf'}), TimeoutError()] * 4 + [
             response({'endpoint': 'late'}), response({'token': 'second'}), response({}, 404)]
-        self.assertEqual(self.invoke('assign', dict(access_token='access', accelerator='T4'))['code'], 'CONNECTION_FAILED')
+        self.assertEqual(self.invoke('assign', dict(access_token='access', accelerator='T4')),
+                         dict(ok=True, data={'endpoint': 'late'}))
         calls = [call.kwargs for call in self.request.call_args_list]
-        self.assertEqual(len(calls), 11)
-        self.assertEqual(len({call['params']['nbh'] for call in calls[:9]}), 1)
-        self.assertTrue(calls[-1]['url'].endswith('/unassign/late'))
-        self.assertEqual(calls[-1]['method'], 'POST')
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(len({call['params']['nbh'] for call in calls}), 1)
+        self.assertTrue(all(call['url'].endswith('/m/assign') for call in calls))
+
+    @patch.object(bridge.time, 'sleep')
+    def test_single_attempt_uses_caller_nbh_and_never_retries_or_cleans_up(self, sleep):
+        payload = dict(access_token='access', accelerator='L4', nbh='a_B-0123456789..', single_attempt=True)
+        self.request.side_effect = [response({'token': 'xsrf'}), response({'message': 'busy'}, 503), response({'endpoint': 'late'})]
+        self.assertEqual(self.invoke('assign', payload), dict(ok=False, code='REQUEST_FAILED', status=503, detail='busy'))
+        self.assertEqual([call.kwargs['method'] for call in self.request.call_args_list], ['GET', 'POST'])
+        self.assertEqual(self.request.call_args.kwargs['timeout'], 90)
+        self.assertEqual(self.invoke('assign', payload), dict(ok=True, data={'endpoint': 'late'}))
+        self.assertEqual(self.request.call_count, 3)
+        for call in self.request.call_args_list:
+            self.assertEqual(call.kwargs['params']['nbh'], payload['nbh'])
+        sleep.assert_not_called()
+
+    def test_reconcile_only_releases_when_explicitly_requested(self):
+        payload = dict(access_token='access', accelerator='A100', high_mem=True, nbh='x' * 64)
+        vm = dict(endpoint='late', accelerator='A100', runtimeProxyInfo={'url': 'https://example.org', 'token': 'proxy'})
+        self.request.side_effect = [response({'token': 'ignored'}), response({**vm, 'extra': 1}), response(vm),
+                                    response({'token': 'release'}), response({})]
+        self.assertEqual(self.invoke('reconcile-assign', payload)['data'], {'assignment': None})
+        self.assertEqual(self.invoke('reconcile-assign', payload)['data'], {'assignment': vm})
+        self.assertEqual(self.invoke('reconcile-assign', {**payload, 'cleanup': True})['data'], {'cleaned_up': True})
+        calls = [call.kwargs for call in self.request.call_args_list]
+        self.assertEqual([call['method'] for call in calls], ['GET'] * 4 + ['POST'])
+        for call in calls[:3]:
+            self.assertTrue(call['url'].endswith('/tun/m/assign'))
+            self.assertEqual(call['params'], dict(authuser='0', variant='GPU', shape='hm', accelerator='A100', nbh=payload['nbh']))
+        self.assertTrue(all(call['url'].endswith('/unassign/late') for call in calls[3:]))
+        self.assertEqual(calls[-1]['data'], b'{}')
+
+    def test_reject_invalid_assignment_ids_before_network_access(self):
+        payload = dict(access_token='access', accelerator='L4')
+        for command in ('assign', 'reconcile-assign'):
+            for nbh in ('', 'a' * 15, 'a' * 65, 'a' * 16 + '/', 'a' * 16 + '\n', 42, None):
+                self.assertEqual(self.invoke(command, {**payload, 'nbh': nbh})['code'], 'INVALID_NBH')
+        self.assertEqual(self.invoke('reconcile-assign', payload)['code'], 'INVALID_NBH')
+        self.request.assert_not_called()
 
     def test_consent_dry_run_preserves_google_query_only_for_allowed_hosts(self):
         params = dict(authuser='0', authtype='dfs_ephemeral', version='2', dryrun='true', propagate='true', record='false')

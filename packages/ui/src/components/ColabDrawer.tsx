@@ -11,6 +11,17 @@ export type ColabHost = {
   saveBackend: (backend: DirectBackend) => Promise<void>;
 };
 export type ColabRun = (action: () => Promise<ColabStateSnapshot | void>, pending?: ColabPhase) => void;
+export const COLAB_WEB_CREATE_URL = 'https://colab.research.google.com/#create=true';
+export function WebRuntimeGuide({ openExternalLink, copy, elapsed }: Pick<ColabHost, 'openExternalLink' | 'copy'> & { elapsed?: number }) {
+  return <div role="status" className="notice warning colab-strip">
+    <span>等待网页开卡{elapsed !== undefined && ` · 已等待 ${elapsed} 秒`}。请用同一 Google 账号在空白 Colab 页选择 GPU，点击「连接」。
+      请勿使用正在运行其他任务的笔记本。接管后可关闭网页标签，停止算力或空闲超时将自动释放运行时。</span>
+    <div className="button-row">
+      <button type="button" className="button" onClick={() => void openExternalLink(COLAB_WEB_CREATE_URL)}>打开空白 Colab 页</button>
+      <button type="button" className="button" onClick={() => void copy(COLAB_WEB_CREATE_URL)}>复制 Colab 链接</button>
+    </div>
+  </div>;
+}
 type DrawerProps = ColabHost & {
   backend: DirectBackend; state: ColabStateSnapshot; busy: boolean; message: string; run: ColabRun;
   onClose: () => void; focusDrive: boolean; loginUrl: string; setLoginUrl: (url: string) => void;
@@ -78,6 +89,7 @@ export function ColabDrawer({ backend, state, call, copy, openExternalLink, save
   return <Dialog drawer title="Colab 运行抽屉" onClose={onClose}>
     <div className="colab-drawer">
       {message && <div className="notice warning" role="status">{message}</div>}
+      {state.phase === 'waiting_web_runtime' && <WebRuntimeGuide {...{ openExternalLink, copy }} elapsed={state.assign_progress?.elapsed_sec} />}
       <section>
         <h3>Google 账号与登录</h3>
         {!state.uv_available && <div className="notice warning">

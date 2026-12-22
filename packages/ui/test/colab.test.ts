@@ -4,12 +4,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, expectTypeOf, it, vi } from 'vitest';
 import { createDefaultRegistry } from '../../server/src/defaults.js';
 import { backendSchema } from '../../server/src/schema.js';
-import { colabPollIntervalMs, colabStopAction, RetryStrip, startWithAccount } from '../src/components/ColabControls';
+import { adoptWeb, adoptWithAccount, AssignStrip, colabPollIntervalMs, colabStopAction, colabStopRequest,
+  displayedAccelerator, RetryStrip, startWithAccount } from '../src/components/ColabControls';
 import { RuntimeFields } from '../src/components/ColabFields';
-import { ColabDrawer, DriveConsent } from '../src/components/ColabDrawer';
+import { ColabDrawer, DriveConsent, WebRuntimeGuide } from '../src/components/ColabDrawer';
 import { getHttpReadinessItems } from '../src/components/Onboarding';
 import { BackendFields, switchBackendType } from '../src/components/RegistryEditors';
-import type { ColabPhase, ColabStateSnapshot, DirectBackend, StudioTools } from '../src/lib/contracts';
+import type { ColabAssignProgress, ColabPhase, ColabStateSnapshot, DirectBackend, StudioTools } from '../src/lib/contracts';
 
 const registry = createDefaultRegistry();
 const backend = registry.backends.find((entry): entry is DirectBackend => entry.type === 'colab_direct')!;
@@ -19,7 +20,7 @@ const state: ColabStateSnapshot = {
 };
 
 it.each<[ColabPhase | undefined, number]>([
-  ['authorizing', 3000], ['assigning', 3000], ['attaching', 3000], ['bootstrapping', 3000], ['stopping', 3000],
+  ['authorizing', 3000], ['assigning', 3000], ['waiting_web_runtime', 3000], ['attaching', 3000], ['bootstrapping', 3000], ['stopping', 3000],
   ['ready', 45000], ['idle', 0], ['needs_drive_consent', 0], ['error', 0], [undefined, 0],
 ])('polling for %s is %i ms', (phase, expected) => {
   expect(colabPollIntervalMs(phase)).toBe(expected);
@@ -47,8 +48,12 @@ it('preserves common editor fields but drops incompatible endpoint fields', () =
 
 it('permits only snapshot metadata, not credential fields or embedded OAuth identities', async () => {
   type Allowed = 'backendId' | 'phase' | 'logs' | 'accounts' | 'active_account' | 'uv_available' | 'uv_install_command' | 'bridge_preparing' | 'has_rclone_config'
-    | 'endpoint' | 'consent_url' | 'actionable_error' | 'runtime' | 'balance' | 'burn_rate' | 'transport' | 'model_source';
+    | 'endpoint' | 'consent_url' | 'actionable_error' | 'assign_progress' | 'runtime' | 'balance' | 'burn_rate' | 'transport' | 'model_source';
   expectTypeOf<keyof ColabStateSnapshot>().toEqualTypeOf<Allowed>();
+  expectTypeOf<keyof ColabAssignProgress>().toEqualTypeOf<'mode' | 'attempt' | 'max_attempts' | 'elapsed_sec' | 'next_retry_in_sec' | 'last_status' | 'detail'>();
+  expectTypeOf<StudioTools['studio_colab_adopt'][1]>().toEqualTypeOf<ColabStateSnapshot>();
+  expectTypeOf<StudioTools['studio_colab_adopt'][0]>().toEqualTypeOf<StudioTools['studio_colab_start'][0] & { wait?: boolean; adopt_only?: boolean }>();
+  expectTypeOf<StudioTools['studio_colab_stop'][0]>().toEqualTypeOf<{ backendId?: string } & { cancel_only?: boolean }>();
   expectTypeOf<StudioTools['studio_colab_state'][1]>().toEqualTypeOf<ColabStateSnapshot>();
   const root = new URL('../src/', import.meta.url);
   const files = await readdir(root, { recursive: true });
@@ -113,6 +118,8 @@ it('keeps cancellation enabled through a busy startup but prevents duplicate sto
     expect(colabStopAction(phase, undefined, true, false)).toEqual({ label: '取消启动并停止算力', disabled: false });
   }
   expect(colabStopAction('stopping', 'Colab L4', true, false)).toBeUndefined();
+  expect(colabStopAction('waiting_web_runtime', undefined, true, false)).toEqual({ label: '取消等待', disabled: false });
+  expect(colabStopAction('waiting_web_runtime', undefined, true, true)).toEqual({ label: '取消等待', disabled: true });
   expect(colabStopAction('idle', undefined, false, false)).toBeUndefined();
 });
 
@@ -125,9 +132,28 @@ it('commits an explicit retry account only after startup accepts it', async () =
   expect(call).toHaveBeenLastCalledWith('studio_colab_select_account', { email: options.account });
 });
 
+it('sends cancel_only for 取消等待 and requires confirmation before a destructive stop', () => {
+  expect(colabStopRequest(backend.id, 'waiting_web_runtime')).toEqual({ backendId: backend.id, cancel_only: true });
+  for (const phase of ['assigning', 'attaching', 'bootstrapping', 'ready', 'needs_drive_consent'] as const) {
+    expect(colabStopRequest(backend.id, phase)).toBeUndefined();
+    expect(colabStopRequest(backend.id, phase, true)).toEqual({ backendId: backend.id });
+  }
+});
+
+it.each([startWithAccount, adoptWithAccount])('never persists the account from a superseded %s result', async acquire => {
+  const gate = Promise.withResolvers<ColabStateSnapshot>();
+  const call = vi.fn().mockReturnValueOnce(gate.promise);
+  let current = true;
+  const pending = acquire(call, { backendId: backend.id, account: 'other@example.org', accelerator: 'T4' }, state.accounts[0], () => current);
+  current = false;
+  gate.resolve({ ...state, phase: 'ready' });
+  await pending;
+  expect(call).toHaveBeenCalledTimes(1);
+});
+
 it('only retries the user-selected GPU or account, never during rendering', () => {
   const retry = vi.fn();
-  const view = RetryStrip({ retry, disabled: false, error: {
+  const view = RetryStrip({ retry, adoptWeb: vi.fn(), adoptOnly: vi.fn(), disabled: false, error: {
     code: 'GPU_MISMATCH', message: '请选择其他 GPU', retry_with_gpus: ['T4', 'NONE'], retry_with_accounts: ['other@example.org'],
   } });
   const html = renderToStaticMarkup(view);
@@ -135,9 +161,90 @@ it('only retries the user-selected GPU or account, never during rendering', () =
   expect(html).toContain('换用 T4 重试');
   expect(html).toContain('切换账号重试');
   expect(retry).not.toHaveBeenCalled();
-  const [, gpus, accounts] = view.props.children;
+  const [, , , gpus, accounts] = view.props.children;
   gpus[0].props.onClick();
   expect(retry.mock.calls).toEqual([[{ accelerator: 'T4' }]]);
   accounts[0].props.onClick();
   expect(retry.mock.calls[1]).toEqual([{ account: 'other@example.org' }]);
+});
+
+const createUrl = 'https://colab.research.google.com/#create=true';
+it('displays the adopted accelerator while live and retains the selection for the next startup', () => {
+  expect(displayedAccelerator('Colab T4', 'L4')).toBe('T4');
+  expect(displayedAccelerator('Colab NONE', 'L4')).toBe('NONE');
+  expect(displayedAccelerator(undefined, 'L4')).toBe('L4');
+});
+
+it('probes for a VM first and opens one blank tab only when the current request must wait', async () => {
+  const options = { backendId: backend.id, account: state.accounts[0], accelerator: 'T4', high_mem: true } as const;
+  const probe = { ...state, phase: 'waiting_web_runtime' };
+  const call = vi.fn().mockResolvedValueOnce(probe).mockResolvedValueOnce(state);
+  const openExternalLink = vi.fn().mockResolvedValue(undefined);
+  const onWaiting = vi.fn(() => true);
+  expect(await adoptWeb({ call, openExternalLink }, options, onWaiting)).toEqual(state);
+  expect(onWaiting).toHaveBeenCalledWith(probe);
+  expect(call.mock.calls).toEqual([false, true].map(wait => ['studio_colab_adopt', { ...options, wait }, { timeout: 3900000 }]));
+  expect(openExternalLink).toHaveBeenCalledExactlyOnceWith(createUrl);
+  expect(openExternalLink.mock.invocationCallOrder[0]).toBeGreaterThan(call.mock.invocationCallOrder[0]);
+  expect(openExternalLink.mock.invocationCallOrder[0]).toBeLessThan(call.mock.invocationCallOrder[1]);
+  call.mockResolvedValueOnce(probe);
+  await adoptWeb({ call, openExternalLink }, options, () => false);
+  expect(call).toHaveBeenCalledTimes(3);
+  expect(openExternalLink).toHaveBeenCalledTimes(1);
+});
+
+it.each(['ready', 'needs_drive_consent', 'error'])('accepts %s directly without opening an extra web tab', async phase => {
+  const result = { ...state, phase };
+  const call = vi.fn().mockResolvedValue(result), openExternalLink = vi.fn(), onWaiting = vi.fn();
+  expect(await adoptWeb({ call, openExternalLink }, { backendId: backend.id }, onWaiting)).toEqual(result);
+  expect(call).toHaveBeenCalledTimes(1);
+  expect(openExternalLink).not.toHaveBeenCalled();
+  expect(onWaiting).not.toHaveBeenCalled();
+});
+
+it('displays retry timing with an active switch button and explains how to connect safely', () => {
+  const adoptWeb = vi.fn(), copy = vi.fn(), openExternalLink = vi.fn();
+  const view = AssignStrip({ accelerator: 'L4', progress: { mode: 'headless', attempt: 2, max_attempts: 8,
+    last_status: 503, next_retry_in_sec: 8, elapsed_sec: 10 }, disabled: false, adoptWeb });
+  const html = renderToStaticMarkup(view);
+  expect(html).toContain('第 2/8 次尝试分配 L4（上次 HTTP 503，8 秒后重试）');
+  expect(html).toContain('改用网页开卡并接管');
+  expect(html).not.toContain('disabled');
+  view.props.children[1].props.onClick();
+  expect(adoptWeb).toHaveBeenCalledOnce();
+  const guide = WebRuntimeGuide({ copy, openExternalLink, elapsed: 19 });
+  const warning = renderToStaticMarkup(guide);
+  for (const label of ['已等待 19 秒', '同一 Google 账号', '选择 GPU', '「连接」', '其他任务', '可关闭网页标签',
+    '停止算力', '空闲超时', '打开空白 Colab 页', '复制 Colab 链接']) expect(warning).toContain(label);
+  for (const button of guide.props.children[1].props.children) button.props.onClick();
+  expect(openExternalLink).toHaveBeenCalledExactlyOnceWith(createUrl);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(createUrl);
+});
+
+it('routes detected GPU clicks through exact adoption on the mismatch account and never starts a VM', async () => {
+  const retry = vi.fn(), adoptWeb = vi.fn();
+  const call = vi.fn().mockResolvedValueOnce({ ...state, phase: 'error', actionable_error: { code: 'RUNTIME_MISSING' } })
+    .mockResolvedValueOnce(state);
+  const detected = 'other@example.org';
+  const adoptOnly = (accelerator: DirectBackend['accelerator'], account?: string) =>
+    adoptWithAccount(call, { backendId: backend.id, account: account ?? state.accounts[0], accelerator }, state.accounts[0], () => true);
+  const mismatch = RetryStrip({ retry, adoptWeb, adoptOnly, disabled: false, error: { code: 'GPU_MISMATCH', message: '请选择', detected_account: detected,
+    detected_gpus: ['T4', 'A100'], retry_with_gpus: ['T4', 'A100', 'NONE'] } });
+  const html = renderToStaticMarkup(mismatch);
+  expect(html).toContain('直接接管运行中的 T4');
+  expect(html).toContain('直接接管运行中的 A100');
+  expect(html).not.toContain('换用 T4 重试');
+  expect(html).toContain('换用 CPU 重试');
+  await mismatch.props.children[1][1].props.onClick();
+  expect(call).toHaveBeenCalledExactlyOnceWith('studio_colab_adopt', {
+    backendId: backend.id, accelerator: 'A100', account: detected, wait: false, adopt_only: true,
+  }, { timeout: 3900000 });
+  await mismatch.props.children[1][0].props.onClick();
+  expect(call).toHaveBeenLastCalledWith('studio_colab_select_account', { email: detected });
+  expect(retry).not.toHaveBeenCalled();
+  const fallback = RetryStrip({ retry, adoptWeb, adoptOnly, disabled: false, error: { code: 'REQUEST_FAILED', message: '503', can_adopt_web: true } });
+  expect(renderToStaticMarkup(fallback)).toContain('网页开卡并接管');
+  expect(adoptWeb).not.toHaveBeenCalled();
+  fallback.props.children[2].props.onClick();
+  expect(adoptWeb).toHaveBeenCalledOnce();
 });

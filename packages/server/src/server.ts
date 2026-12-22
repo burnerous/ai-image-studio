@@ -174,7 +174,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   const store = new StudioStore(options.dataDir ?? resolveDataDir());
   await store.initialize();
   const thumbnails = new ThumbnailService(store.dataDir);
-  const server = new McpServer({ name: 'ai-image-studio', version: '0.3.2' });
+  const server = new McpServer({ name: 'ai-image-studio', version: '0.3.3' });
   const colab = new ColabRuntimeManager(store, options.fetchImpl, undefined, options.colabBridge);
   server.server.onclose = () => colab.dispose();
   const serverDir = options.serverDir ?? dirname(fileURLToPath(import.meta.url));
@@ -283,19 +283,25 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     input => colab.completeLogin(input.callback_or_code, input.backendId));
   tool('studio_colab_select_account', 'Select a Colab account.', accountSchema, input => colab.selectAccount(input.email));
   tool('studio_colab_remove_account', 'Remove a Colab account.', accountSchema, input => colab.removeAccount(input.email));
-  tool('studio_colab_start', 'Attach or start Colab.', colabTarget.extend({
+  const colabStart = colabTarget.extend({
     accelerator: z.enum(['NONE', 'T4', 'L4', 'A100']).optional(), high_mem: z.boolean().optional(),
     launch_profile: z.enum(['krea2']).optional(),
     model_source: z.enum(['drive_first', 'rclone_fallback', 'hf_direct']).optional(),
     transport: transportSchema.optional(), account: z.email().optional(),
-  }), ({ backendId, ...options }) => colab.start(backendId, options));
+  });
+  tool('studio_colab_start', 'Attach or start Colab.', colabStart, ({ backendId, ...options }) => colab.start(backendId, options));
+  tool('studio_colab_adopt', 'Adopt a running Colab runtime or wait for one from the web.',
+    colabStart.extend({ wait: z.boolean().optional(), adopt_only: z.boolean().optional() }),
+    ({ backendId, ...options }) => colab.adoptWebRuntime(backendId, options));
   tool('studio_colab_continue_drive', 'Continue Colab setup.', colabTarget.extend({
     mode: z.enum(['retry_drive', 'fallback_rclone', 'fallback_hf']),
   }), input => colab.continueAfterDriveConsent(input.backendId, input.mode));
   tool('studio_colab_restart_comfy', 'Restart ComfyUI.', colabTarget, input => colab.restartComfyUI(input.backendId));
   tool('studio_colab_switch_transport', 'Switch Colab transport.', colabTarget.extend({ transport: transportSchema }),
     input => colab.switchTransport(input.backendId, input.transport));
-  tool('studio_colab_stop', 'Stop and release Colab.', colabTarget, input => colab.stopRuntime(input.backendId));
+  tool('studio_colab_stop', 'Cancel acquisition only or stop and release Colab.',
+    colabTarget.extend({ cancel_only: z.boolean().optional() }),
+    input => colab.stopRuntime(input.backendId, { cancelOnly: input.cancel_only }));
 
   tool('get_studio_config', 'Read the Studio configuration.', z.object({}), async () => {
     const { registry, remoteInventory, backendStatuses } = await store.initialize();

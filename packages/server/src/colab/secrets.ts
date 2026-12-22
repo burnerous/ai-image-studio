@@ -30,7 +30,7 @@ export function redactSecrets(text: string) {
   for (const secret of registered) text = text.replaceAll(secret, '[redacted]');
   return text.replace(/unauthorized[_-]?redirect[_-]?uri.*/gi, '[redacted]')
     .replace(/bearer[\s+]+[^\s"',;]+/gi, '[redacted]')
-    .replace(/\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf|token|code_verifier|code|state)\b["'\s+]*[:=][\s+]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}]+)/gi, '[redacted]')
+    .replace(/\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf(?:[_-]?token)?|nbh|token|code_verifier|code|state)\b["'\s+]*[:=][\s+]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}]+)/gi, '[redacted]')
     .replace(/[^\s"'<>@]+@[^\s"'<>@]+/g, '[redacted]');
 }
 
