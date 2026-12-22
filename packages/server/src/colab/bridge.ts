@@ -13,7 +13,10 @@ function unsafePath(path: string) {
   return unsafe(route.slice(1)) || [...new URLSearchParams(query).values()].some(unsafe);
 }
 
-async function relay(session: Pick<JupyterSession, 'execute'>, request: IncomingMessage, response: ServerResponse) {
+type SessionLike = Pick<JupyterSession, 'execute'>;
+export type SessionSource = SessionLike | (() => SessionLike | undefined | Promise<SessionLike | undefined>);
+
+async function relay(getSession: () => SessionLike | undefined | Promise<SessionLike | undefined>, request: IncomingMessage, response: ServerResponse) {
   const path = request.url ?? '';
   const method = request.method;
   const mime = request.headers['content-type'] ?? 'application/json';
@@ -22,6 +25,8 @@ async function relay(session: Pick<JupyterSession, 'execute'>, request: Incoming
     response.writeHead(403).end(); return;
   }
   if (Number(request.headers['content-length']) > limit) { response.writeHead(413).end(); return; }
+  const session = await getSession();
+  if (!session) { response.writeHead(503).end(); return; }
   const variable = '_studio_' + randomBytes(12).toString('hex');
   let size = 0, initialized = false;
   try {
@@ -79,9 +84,10 @@ studio_relay(${initialized ? `globals().pop('${variable}')` : 'None'})`;
   }
 }
 
-export async function createBridge(session: Pick<JupyterSession, 'execute'>) {
+export async function createBridge(session: SessionSource) {
+  const getSession = typeof session === 'function' ? session : () => session;
   const server = createServer((request, response) => {
-    void relay(session, request, response).catch(() => {
+    void relay(getSession, request, response).catch(() => {
       if (response.headersSent) response.destroy(); else response.writeHead(502).end();
     });
   });

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { acquireLock, sameBackendEndpoint, StudioStore } from '../registry.js';
 import type { Backend } from '../schema.js';
 import { createBridge } from './bridge.js';
@@ -48,12 +49,16 @@ export type ColabStateSnapshot = {
   actionable_error?: ColabActionableError; runtime?: string; balance?: number; burn_rate?: number;
   transport?: DirectBackend['transport']; model_source?: DirectBackend['model_source'];
 };
+export type ColabReconnectOptions = { renewMs?: number; retryDelaysMs?: number[] };
+const DEFAULT_RENEW_MS = 45 * 60 * 1000;
+const DEFAULT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
 type Runtime = {
   lastCellError?: string;
   driveToken?: string;
   id: string; phase: ColabPhase; logs: string[]; base: DirectBackend; config: DirectBackend;
   api?: ColabProtocol; vm?: string; session?: JupyterSession; bridge?: Awaited<ReturnType<typeof createBridge>>;
   url?: string; consent?: string; error?: ColabActionableError; balance?: number; rate?: number; monitor?: NodeJS.Timeout; launchId?: string;
+  renewTimer?: NodeJS.Timeout; reconnecting?: Promise<JupyterSession | undefined>;
 };
 
 export class ColabRuntimeManager extends ColabLogin {
@@ -62,9 +67,13 @@ export class ColabRuntimeManager extends ColabLogin {
   private stopping = new Set<string>();
   private lifetime = new AbortController();
   private preparing = false;
+  private readonly renewMs: number;
+  private readonly retryDelaysMs: number[];
   constructor(private store: StudioStore, private fetcher: typeof fetch = fetch, secrets = new ColabSecretStore(store.dataDir),
-    bridge: ColabBridge = createUvColabBridge()) {
+    bridge: ColabBridge = createUvColabBridge(), reconnect: ColabReconnectOptions = {}) {
     super(secrets, bridge);
+    this.renewMs = reconnect.renewMs ?? DEFAULT_RENEW_MS;
+    this.retryDelaysMs = reconnect.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   }
   override async beginLogin(includeDrive = true, backendId?: string) {
     const backend = await this.backend(backendId);
@@ -230,12 +239,9 @@ export class ColabRuntimeManager extends ColabLogin {
       await runtime.session?.destroy();
       if (this.stopping.has(runtime.id)) return;
       this.lifetime.signal.throwIfAborted();
-      const session = runtime.session = await api.attach(vm, backend.proxy_url, this.lifetime.signal);
+      const session = await api.attach(vm, backend.proxy_url, this.lifetime.signal);
       if (this.lifetime.signal.aborted || this.stopping.has(runtime.id)) { session.close(); return; }
-      session.onDisconnect = () => {
-        this.detach(runtime);
-        if (runtime.phase === 'ready') void this.phase(runtime, 'error').catch(() => undefined);
-      };
+      this.bindSession(runtime, session);
       if (refresh) {
         await session.execute("import urllib.request\nwith urllib.request.urlopen('http://127.0.0.1:8188/system_stats',timeout=5) as result: result.read(1)");
         const minutes = runtime.config.idle_shutdown_minutes;
@@ -283,8 +289,82 @@ export class ColabRuntimeManager extends ColabLogin {
       } });
     await this.transport(runtime, config.transport);
   }
+  private bindSession(runtime: Runtime, session: JupyterSession) {
+    runtime.session = session;
+    session.onDisconnect = () => {
+      if (runtime.session !== session) return;
+      if (this.lifetime.signal.aborted || this.stopping.has(runtime.id) || runtime.phase !== 'ready') {
+        this.detach(runtime);
+        return;
+      }
+      void this.recoverSession(runtime, session, 'disconnect');
+    };
+  }
+  private scheduleRenew(runtime: Runtime, session: JupyterSession, delayMs = this.renewMs) {
+    clearTimeout(runtime.renewTimer);
+    runtime.renewTimer = undefined;
+    if (delayMs <= 0 || this.lifetime.signal.aborted || this.stopping.has(runtime.id) || runtime.phase !== 'ready') return;
+    runtime.renewTimer = setTimeout(() => {
+      if (runtime.session === session && runtime.phase === 'ready') void this.recoverSession(runtime, session, 'renew');
+    }, delayMs).unref();
+  }
+  private recoverSession(runtime: Runtime, staleSession: JupyterSession, reason: 'renew' | 'disconnect'): Promise<JupyterSession | undefined> {
+    if (runtime.reconnecting) return runtime.reconnecting;
+    const active = () => !this.lifetime.signal.aborted && !this.stopping.has(runtime.id)
+      && runtime.phase === 'ready' && runtime.session === staleSession && Boolean(runtime.api && runtime.vm);
+    const task = (async (): Promise<JupyterSession | undefined> => {
+      if (!active()) return undefined;
+      const api = runtime.api!;
+      const endpoint = runtime.vm!;
+      const attempts = reason === 'renew' ? [0] : [0, ...this.retryDelaysMs];
+      for (const delay of attempts) {
+        if (delay > 0) {
+          try { await sleep(delay, undefined, { signal: this.lifetime.signal }); }
+          catch { return undefined; }
+        }
+        if (!active()) return undefined;
+        try {
+          const list = await api.list();
+          if (!active()) return undefined;
+          const vm = list.find(item => item.endpoint === endpoint);
+          if (!vm) throw new ColabError('RUNTIME_MISSING');
+          const next = await api.attach(vm, runtime.config.proxy_url, this.lifetime.signal);
+          if (!active()) { await next.destroy().catch(() => undefined); return undefined; }
+          this.bindSession(runtime, next);
+          this.log(runtime, reason === 'renew' ? 'session_refreshed' : 'session_reconnected');
+          this.scheduleRenew(runtime, next);
+          if (runtime.config.idle_shutdown_minutes) {
+            clearTimeout(runtime.monitor);
+            this.monitor(runtime, next);
+          }
+          void (reason === 'renew' ? staleSession.drainAndDestroy() : staleSession.destroy()).catch(() => undefined);
+          return next;
+        } catch (error) {
+          if (error instanceof ColabError && error.code === 'RUNTIME_MISSING') break;
+          if (reason === 'renew') {
+            const detail = error instanceof ColabError ? error.code : error instanceof Error ? error.message : 'UNKNOWN';
+            this.log(runtime, `session_refresh_deferred: ${detail}`);
+            this.scheduleRenew(runtime, staleSession, Math.min(this.renewMs, 60_000));
+            return runtime.session;
+          }
+        }
+      }
+      if (active()) {
+        this.log(runtime, 'session_reconnect_failed');
+        this.detach(runtime);
+        await this.phase(runtime, 'error').catch(() => undefined);
+      }
+      return undefined;
+    })().finally(() => {
+      if (runtime.reconnecting === task) runtime.reconnecting = undefined;
+    });
+    runtime.reconnecting = task;
+    return task;
+  }
   private detach(runtime: Runtime) {
     clearTimeout(runtime.monitor);
+    clearTimeout(runtime.renewTimer);
+    runtime.renewTimer = undefined;
     runtime.bridge?.close();
     runtime.bridge = undefined;
     runtime.url = undefined;
@@ -299,7 +379,10 @@ export class ColabRuntimeManager extends ColabLogin {
       runtime.url = url;
     } else {
       await session.execute(stopTunnel);
-      runtime.bridge = await createBridge(session);
+      runtime.bridge = await createBridge(async () => {
+        if (runtime.reconnecting) await runtime.reconnecting.catch(() => undefined);
+        return runtime.phase === 'ready' ? runtime.session : undefined;
+      });
       runtime.url = runtime.bridge.url;
     }
     if (this.lifetime.signal.aborted) { this.detach(runtime); return; }
@@ -313,6 +396,7 @@ export class ColabRuntimeManager extends ColabLogin {
       runtime.base = { ...runtime.base, transport: mode };
     }
     await this.phase(runtime, 'ready');
+    this.scheduleRenew(runtime, session);
     if (runtime.config.idle_shutdown_minutes) this.monitor(runtime, session);
   }
   private monitor(runtime: Runtime, session: JupyterSession) {

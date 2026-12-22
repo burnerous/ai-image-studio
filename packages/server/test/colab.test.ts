@@ -650,6 +650,82 @@ it('sends periodic WebSocket ping keepalive frames and stops them on close', asy
   expect(written.length).toBe(countAtClose);
 });
 
+it('auto-reconnects on unexpected WS drop and keeps the same local bridge endpoint alive', async () => {
+  const mock = await peer();
+  const store = new StudioStore(temp());
+  await store.updateRegistry(registry => { registry.settings.active_backend_id = config.id; });
+  const manager = new ColabRuntimeManager(store, fetch, await seeded(), mock.bridge, { renewMs: 0, retryDelaysMs: [20, 40] });
+  cleanup.push(() => manager.dispose());
+
+  const ready = await manager.start(config.id, { model_source: 'hf_direct' });
+  expect(ready.phase).toBe('ready');
+  const bridgeUrl = ready.endpoint!;
+  expect(mock.info.attempts).toBe(1);
+
+  // Simulate Colab proxy kicking the expired WS socket.
+  for (const socket of [...mock.sockets]) socket.destroy();
+
+  // Request sent to the same local bridge URL seamlessly waits for reconnect and succeeds.
+  const response = await fetch(`${bridgeUrl}/system_stats`);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(stats);
+
+  const after = await manager.state(config.id);
+  expect(after.phase).toBe('ready');
+  expect(after.endpoint).toBe(bridgeUrl);
+  expect(after.logs).toContain('session_reconnected');
+  expect(mock.info.attempts).toBeGreaterThanOrEqual(2);
+});
+
+it('proactively renews the Colab session before token expiry without dropping ready state', async () => {
+  const mock = await peer();
+  const store = new StudioStore(temp());
+  await store.updateRegistry(registry => { registry.settings.active_backend_id = config.id; });
+  const manager = new ColabRuntimeManager(store, fetch, await seeded(), mock.bridge, { renewMs: 60, retryDelaysMs: [20] });
+  cleanup.push(() => manager.dispose());
+
+  const ready = await manager.start(config.id, { model_source: 'hf_direct' });
+  expect(ready.phase).toBe('ready');
+  const bridgeUrl = ready.endpoint!;
+
+  await vi.waitFor(async () => {
+    const after = await manager.state(config.id);
+    expect(after.phase).toBe('ready');
+    expect(after.endpoint).toBe(bridgeUrl);
+    expect(after.logs).toContain('session_refreshed');
+    expect(mock.info.attempts).toBeGreaterThanOrEqual(2);
+  }, { timeout: 3000 });
+
+  const response = await fetch(`${bridgeUrl}/system_stats`);
+  expect(response.status).toBe(200);
+});
+
+it('transitions to error and tears down bridge when the remote VM is gone on disconnect', async () => {
+  const mock = await peer();
+  let vmAlive = true;
+  const wrappedBridge = mockBridge(async (command, payload) => {
+    if (command === 'list-assignments' && !vmAlive) return { assignments: [] };
+    return mock.bridge.run(command, payload);
+  });
+  const store = new StudioStore(temp());
+  await store.updateRegistry(registry => { registry.settings.active_backend_id = config.id; });
+  const manager = new ColabRuntimeManager(store, fetch, await seeded(), wrappedBridge, { renewMs: 0, retryDelaysMs: [20] });
+  cleanup.push(() => manager.dispose());
+
+  const ready = await manager.start(config.id, { model_source: 'hf_direct' });
+  expect(ready.phase).toBe('ready');
+
+  vmAlive = false;
+  for (const socket of [...mock.sockets]) socket.destroy();
+
+  await vi.waitFor(async () => {
+    const after = await manager.state(config.id);
+    expect(after.phase).toBe('error');
+    expect(after.endpoint).toBeUndefined();
+    expect(after.logs).toContain('session_reconnect_failed');
+  }, { timeout: 3000 });
+});
+
 it('keeps secrets out of MCP responses and exposes only the ready bridge to the model', async () => {
   const mock = await peer();
   const store = new StudioStore(temp());

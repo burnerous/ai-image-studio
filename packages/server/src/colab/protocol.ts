@@ -143,6 +143,11 @@ export class JupyterSession {
   }
   close() { this.onDisconnect = undefined; this.channel.close(); }
   async destroy() { this.close(); await this.release?.(); }
+  async drainAndDestroy() {
+    this.onDisconnect = undefined;
+    await this.tail.catch(() => undefined);
+    await this.destroy();
+  }
   execute(code: string, options: ExecuteOptions = {}) {
     const task = this.tail.then(() => this.run(code, options));
     this.tail = task.catch(() => undefined);
