@@ -32,6 +32,9 @@ function formatColabError(code: string, status: number, detail: string, accelera
   if (code === 'CELL_FAILED' && lastCellError) return `Colab cell failed: ${redactSecrets(lastCellError).slice(0, 180)}`;
   if (code === 'STOP_FIRST') return '请先停止当前 Colab 实例，再切换账号或运行设置。';
   if (code === 'TOO_MANY_ACTIVE_RUNTIMES') return 'Stop another runtime or select a different account.';
+  if (code === 'INVALID_RESPONSE') {
+    return `Colab 返回了非预期的响应${status ? `（HTTP ${status}）` : ''}${detail ? `：${detail}。` : '。'}请检查代理设置或稍后重试。`;
+  }
   if (code === 'REQUEST_FAILED') {
     const gpu = accelerator === 'NONE' ? 'CPU' : accelerator;
     if (status === 502 || status === 503 || status === 504) {

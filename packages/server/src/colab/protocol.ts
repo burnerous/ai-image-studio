@@ -4,7 +4,7 @@ import type { ColabBridge } from './bridge-cli.js';
 import { z } from 'zod';
 import type { Backend } from '../schema.js';
 import { authHeaders, Channel, connectChannel, requestViaProxy, resolveProxyUrl } from './channel.js';
-import { ColabSecretStore, protect } from './secrets.js';
+import { ColabSecretStore, protect, redactSecrets } from './secrets.js';
 
 export type DirectBackend = Extract<Backend, { type: 'colab_direct' }>;
 const assignment = z.object({ endpoint: z.string().regex(/^[\w.-]+$/), accelerator: z.string().optional(),
@@ -24,6 +24,101 @@ export class ColabError extends Error {
   can_adopt_web?: boolean;
 }
 
+function toHeaderRecord(init?: HeadersInit): Record<string, string> {
+  if (!init) return {};
+  const preferred = new Map<string, string>();
+  const register = (key: string) => {
+    const lower = key.toLowerCase();
+    if (!preferred.has(lower)) preferred.set(lower, key);
+  };
+  if (Array.isArray(init)) {
+    for (const [key] of init) register(key);
+  } else if (!(init instanceof Headers)) {
+    for (const key of Object.keys(init)) register(key);
+  }
+  const result: Record<string, string> = {};
+  for (const [lower, value] of new Headers(init).entries()) {
+    result[preferred.get(lower) ?? lower] = value;
+  }
+  return result;
+}
+
+function truncateCodePoints(value: string, max: number): string {
+  const points = [...value];
+  return points.length <= max ? value : points.slice(0, max).join('');
+}
+
+function stripTagsLinear(input: string): string {
+  let out = '';
+  let index = 0;
+  while (index < input.length) {
+    const open = input.indexOf('<', index);
+    if (open === -1) {
+      out += input.slice(index);
+      break;
+    }
+    out += input.slice(index, open);
+    const close = input.indexOf('>', open + 1);
+    if (close === -1) {
+      out += input.slice(open);
+      break;
+    }
+    out += ' ';
+    index = close + 1;
+  }
+  return out;
+}
+
+function extractTitleLinear(input: string): string | undefined {
+  const lower = input.toLowerCase();
+  const start = lower.indexOf('<title');
+  if (start === -1) return undefined;
+  const openEnd = lower.indexOf('>', start + 6);
+  if (openEnd === -1) return undefined;
+  const end = lower.indexOf('</title>', openEnd + 1);
+  if (end === -1) return undefined;
+  return input.slice(openEnd + 1, end);
+}
+
+function compactTarget(target: string, max: number): string {
+  const points = [...target];
+  if (points.length <= max) return target;
+  const tailLen = Math.min(32, Math.floor(max / 2));
+  const headLen = Math.max(0, max - tailLen - 1);
+  return `${points.slice(0, headLen).join('')}…${points.slice(-tailLen).join('')}`;
+}
+
+function invalidResponseDetail(rawUrl: string, text: string): string | undefined {
+  let target = '';
+  try {
+    const parsed = new URL(rawUrl);
+    target = `${parsed.origin}${parsed.pathname}`;
+  } catch { /* ignore malformed URL */ }
+  const MAX_SCAN = 8192;
+  let sample = text.length > MAX_SCAN ? text.slice(0, MAX_SCAN) : text;
+  if (text.length > MAX_SCAN) {
+    // Drop any incomplete trailing token at the scan boundary so a split secret cannot survive.
+    let end = sample.length;
+    while (end > 0 && !/\s/.test(sample[end - 1])) end--;
+    sample = sample.slice(0, end);
+  }
+  const title = extractTitleLinear(sample);
+  const rawSnippet = stripTagsLinear(title ?? sample).replace(/\s+/g, ' ').trim();
+  const redactedSnippet = rawSnippet ? redactSecrets(rawSnippet).trim() : '';
+  const redactedTarget = target ? redactSecrets(target).trim() : '';
+  const BUDGET = 160;
+  if (redactedTarget && redactedSnippet) {
+    const reservedSnippet = Math.min([...redactedSnippet].length, 60);
+    const targetLimit = Math.max(40, BUDGET - 3 - reservedSnippet);
+    const boundedTarget = compactTarget(redactedTarget, targetLimit);
+    const snippetLimit = Math.max(0, BUDGET - 3 - [...boundedTarget].length);
+    const boundedSnippet = truncateCodePoints(redactedSnippet, snippetLimit);
+    return boundedSnippet ? `${boundedTarget} | ${boundedSnippet}` : boundedTarget;
+  }
+  return redactedTarget ? compactTarget(redactedTarget, BUDGET)
+    : redactedSnippet ? truncateCodePoints(redactedSnippet, BUDGET) : undefined;
+}
+
 export async function requestJson(fetcher: typeof fetch, url: string, options: RequestInit = {}, proxy?: string) {
   let response: Pick<Response, 'status' | 'ok'>;
   let text: string;
@@ -31,7 +126,7 @@ export async function requestJson(fetcher: typeof fetch, url: string, options: R
     const proxyUrl = fetcher === fetch ? resolveProxyUrl(new URL(url), proxy) : undefined;
     const signal = options.signal ?? AbortSignal.timeout(30000);
     if (proxyUrl) {
-      const headers = Object.fromEntries(new Headers(options.headers));
+      const headers = toHeaderRecord(options.headers);
       const body = options.body == null ? undefined : String(options.body);
       const result = await requestViaProxy(url, { method: options.method, headers, body, signal }, proxyUrl);
       response = result;
@@ -46,7 +141,7 @@ export async function requestJson(fetcher: typeof fetch, url: string, options: R
   if (response.status === 412) throw new ColabError('TOO_MANY_ACTIVE_RUNTIMES', 412);
   let data: Record<string, unknown>;
   try { data = z.record(z.string(), z.unknown()).parse(JSON.parse(text || '{}')); }
-  catch { throw new ColabError('INVALID_RESPONSE', response.status); }
+  catch { throw new ColabError('INVALID_RESPONSE', response.status, undefined, undefined, invalidResponseDetail(url, text)); }
   if (!response.ok || data.error || data.success === false) {
     const err = data.error;
     const rawDetail = typeof err === 'string' ? err
@@ -120,7 +215,7 @@ export class ColabProtocol {
     url.pathname = url.pathname.replace(/\/+$/, '') + '/api/kernels';
     if (url.origin === 'https://colab.research.google.com') url.searchParams.set('authuser', '0');
     else url.searchParams.delete('authuser');
-    const headers = authHeaders(info.token);
+    const headers = { ...authHeaders(info.token), Accept: 'application/json' };
     const backoffs = [500, 1500];
     let kernel;
     for (let attempt = 0; ; attempt++) {

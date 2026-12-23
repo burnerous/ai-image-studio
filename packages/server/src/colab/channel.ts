@@ -1,12 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import { isIP } from 'node:net';
 import tls from 'node:tls';
 import type { Duplex } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-// Verify Colab accepts ai-image-studio on the next authorized live run.
-export const agent = { 'X-Colab-Client-Agent': 'ai-image-studio' };
+export const agent = { 'X-Colab-Client-Agent': 'colab-cli' };
 export const authHeaders = (token: string) => ({ ...agent, Authorization: `Bearer ${token}`, 'X-Colab-Runtime-Proxy-Token': token });
 const maxFrame = 8 << 20;
 const decoder = new TextDecoder('utf8', { fatal: true });
@@ -141,19 +141,30 @@ export function resolveProxyUrl(url: URL, proxy?: string): string | undefined {
   return proxy || process.env.HTTPS_PROXY || process.env.https_proxy || undefined;
 }
 
+function tlsIdentity(hostname: string): { host: string; servername?: string } {
+  const host = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  return isIP(host) ? { host } : { host, servername: host };
+}
+
 export async function requestViaProxy(address: string, options: {
   method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal;
 }, proxy: string): Promise<{ status: number; ok: boolean; text: string }> {
   const target = new URL(address);
   const secure = target.protocol === 'https:';
   const client = secure ? https : http;
+  const identity = secure ? tlsIdentity(target.hostname) : undefined;
   const { method, headers, body, signal = AbortSignal.timeout(30000) } = options;
   const tunnel = await connectProxy(new URL(proxy), target, signal);
+  const requestHeaders: Record<string, string> = { Host: target.host };
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (key.toLowerCase() !== 'host') requestHeaders[key] = value;
+  }
   try {
     return await new Promise<{ status: number; ok: boolean; text: string }>((resolve, reject) => {
       const request = client.request(target, {
-        method, headers, signal,
-        createConnection: () => secure ? tls.connect({ socket: tunnel, servername: target.hostname }) : tunnel,
+        method, headers: requestHeaders, signal, defaultPort: secure ? 443 : 80,
+        ...(identity?.servername && { servername: identity.servername }),
+        createConnection: () => secure ? tls.connect({ socket: tunnel, ...identity }) : tunnel,
       }, response => {
         const status = response.statusCode ?? 0;
         response.once('error', reject);
@@ -179,13 +190,14 @@ export async function requestViaProxy(address: string, options: {
 async function upgrade(url: URL, token: string, proxy: string | undefined, signal: AbortSignal) {
   const secure = url.protocol === 'https:';
   const client = secure ? https : http;
+  const identity = secure ? tlsIdentity(url.hostname) : undefined;
   const tunnel = proxy ? await connectProxy(new URL(proxy), url, signal) : undefined;
   const key = randomBytes(16).toString('base64');
   const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   return new Promise<Channel>((resolve, reject) => {
     const request = client.request(url, {
-      signal, servername: url.hostname,
-      ...(tunnel && { createConnection: () => secure ? tls.connect({ socket: tunnel, servername: url.hostname }) : tunnel }),
+      signal, defaultPort: secure ? 443 : 80, ...(identity?.servername && { servername: identity.servername }),
+      ...(tunnel && { createConnection: () => secure ? tls.connect({ socket: tunnel, ...identity }) : tunnel }),
       headers: { ...authHeaders(token), Origin: url.origin, Host: url.host, Connection: 'Upgrade', Upgrade: 'websocket',
         'Sec-WebSocket-Key': key, 'Sec-WebSocket-Version': '13' },
     });

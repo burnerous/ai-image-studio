@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { connect, Server } from 'node:net';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
+import tls from 'node:tls';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -15,7 +16,7 @@ import { ColabSecretStore, protect, redactSecrets } from '../src/colab/secrets.j
 import { ColabError, ColabProtocol, JupyterSession, requestJson, type DirectBackend } from '../src/colab/protocol.js';
 import { createUvColabBridge, resolveBridgeScriptPath, type ColabBridge } from '../src/colab/bridge-cli.js';
 import { ColabRuntimeManager, type ColabAssignPolicy } from '../src/colab/manager.js';
-import { Channel, connectChannel } from '../src/colab/channel.js';
+import { authHeaders, Channel, connectChannel } from '../src/colab/channel.js';
 import { bootstrap, launch, readWatchdog, stopTunnel, watchdog } from '../src/colab/profiles.js';
 import { temporaryDirectory } from './fixtures.js';
 
@@ -48,7 +49,7 @@ async function peer() {
     const session = url.searchParams.get('session_id');
     info.token = url.searchParams.get('colab-runtime-proxy-token')!;
     expect(request.headers).toMatchObject({ authorization: 'Bearer proxy-private', 'x-colab-runtime-proxy-token': 'proxy-private',
-      'x-colab-client-agent': 'ai-image-studio', origin: url.origin });
+      'x-colab-client-agent': 'colab-cli', origin: url.origin });
     const accept = createHash('sha1').update(request.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     let pending: Buffer = Buffer.alloc(0), parent = {};
@@ -1042,6 +1043,152 @@ it('routes kernel creation and deletion through a local CONNECT proxy', async ()
   expect(mock.info.kernel).toBe(body);
   expect(await requestJson(fetch, url + '/kernel', { method: 'DELETE' }, proxyUrl)).toEqual({});
   expect(authorities).toEqual(['runtime.invalid:80', 'runtime.invalid:80']);
+});
+
+it('preserves HTTPS default-port Host header, IPv6 TLS SNI handling, and header semantics over a CONNECT proxy', async () => {
+  const seen: { host?: string; rawHeaders: string[]; headers: Record<string, string | string[] | undefined>; method?: string; url?: string }[] = [];
+  const upstreamServer = createServer((request, response) => {
+    seen.push({ host: request.headers.host, rawHeaders: [...request.rawHeaders], headers: { ...request.headers }, method: request.method, url: request.url });
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ id: 'kernel-https' }));
+  });
+  await new Promise<void>(resolve => upstreamServer.listen(0, '127.0.0.1', resolve));
+  cleanup.push(() => { upstreamServer.close(); });
+  const upstreamPort = (upstreamServer.address() as { port: number }).port;
+
+  const authorities: string[] = [];
+  const proxy = createServer();
+  proxy.on('connect', (request, downstream) => {
+    authorities.push(request.url!);
+    const upstream = connect(upstreamPort, '127.0.0.1', () => {
+      downstream.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      downstream.pipe(upstream).pipe(downstream);
+    });
+    cleanup.push(() => { upstream.destroy(); downstream.destroy(); });
+  });
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  cleanup.push(() => { proxy.close(); });
+  const proxyPort = (proxy.address() as { port: number }).port;
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+  const tlsCalls: { host?: string; servername?: string }[] = [];
+  const tlsSpy = vi.spyOn(tls, 'connect').mockImplementation(((options: tls.ConnectionOptions) => {
+    tlsCalls.push({ host: options.host, servername: options.servername });
+    return options.socket as unknown as tls.TLSSocket;
+  }) as typeof tls.connect);
+  try {
+    // 1. Default-port HTTPS WITHOUT any caller-supplied host header (directly guards against Node's auto :80 bug)
+    const defaultPortUrl = 'https://8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev/api/kernels';
+    const headers = { ...authHeaders('proxy-private'), Accept: 'application/json', 'Content-Type': 'application/json' };
+    expect(await requestJson(fetch, defaultPortUrl, { method: 'POST', headers, body: '{"name":"python3"}' }, proxyUrl))
+      .toEqual({ id: 'kernel-https' });
+
+    // 2. Caller-supplied spoofed host header is stripped and replaced with target.host; duplicate mixed-case tuples combine
+    expect(await requestJson(fetch, defaultPortUrl, {
+      method: 'POST',
+      headers: [['host', 'spoofed.invalid'], ['Accept', 'application/json'], ['accept', 'text/plain']],
+      body: '{}',
+    }, proxyUrl)).toEqual({ id: 'kernel-https' });
+
+    // 3. Custom port preserves explicit port in Host and CONNECT authority; Headers instance works
+    const customPortUrl = 'https://runtime.invalid:8443/api/kernels';
+    expect(await requestJson(fetch, customPortUrl, {
+      method: 'POST',
+      headers: new Headers({ Accept: 'application/json' }),
+      body: '{}',
+    }, proxyUrl)).toEqual({ id: 'kernel-https' });
+
+    // 4. IPv6 literal keeps brackets in CONNECT/Host but omits TLS SNI servername
+    const ipv6Url = 'https://[2001:db8::1]:8443/api/kernels';
+    expect(await requestJson(fetch, ipv6Url, { method: 'POST', headers: { Accept: 'application/json' }, body: '{}' }, proxyUrl))
+      .toEqual({ id: 'kernel-https' });
+  } finally {
+    tlsSpy.mockRestore();
+  }
+
+  expect(authorities).toEqual([
+    '8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev:443',
+    '8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev:443',
+    'runtime.invalid:8443',
+    '[2001:db8::1]:8443',
+  ]);
+  expect(tlsCalls).toEqual([
+    { host: '8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev', servername: '8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev' },
+    { host: '8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev', servername: '8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev' },
+    { host: 'runtime.invalid', servername: 'runtime.invalid' },
+    { host: '2001:db8::1', servername: undefined },
+  ]);
+  expect(seen[0].host).toBe('8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev');
+  expect(seen[0].rawHeaders).toEqual(expect.arrayContaining([
+    'Host', '8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev',
+    'X-Colab-Client-Agent', 'colab-cli',
+    'X-Colab-Runtime-Proxy-Token', 'proxy-private',
+    'Accept', 'application/json',
+  ]));
+  expect(seen[0].rawHeaders.filter(h => h.toLowerCase() === 'host')).toHaveLength(1);
+  expect(seen[1].host).toBe('8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev');
+  expect(seen[1].rawHeaders.filter(h => h.toLowerCase() === 'host')).toHaveLength(1);
+  expect(seen[1].headers.accept).toBe('application/json, text/plain');
+  expect(seen[1].rawHeaders).toContain('Accept');
+  expect(seen[2].host).toBe('runtime.invalid:8443');
+  expect(seen[3].host).toBe('[2001:db8::1]:8443');
+});
+
+it('surfaces redacted path and body summary on non-JSON INVALID_RESPONSE errors safely in linear time', async () => {
+  protect('super-secret-proxy-token');
+  const plainFetcher = (async () => new Response('404 page not found for super-secret-proxy-token\n', { status: 404 })) as typeof fetch;
+  let caught: unknown;
+  try {
+    await requestJson(plainFetcher, 'https://8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev/api/kernels?colab-runtime-proxy-token=super-secret-proxy-token');
+  } catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(ColabError);
+  const err = caught as ColabError;
+  expect(err.code).toBe('INVALID_RESPONSE');
+  expect(err.status).toBe(404);
+  expect(err.detail).toContain('https://8080-gpu-t4-s-demo.us-central1.prod.r.colab.dev/api/kernels');
+  expect(err.detail).toContain('404 page not found');
+  expect(err.detail).not.toContain('super-secret-proxy-token');
+  expect(err.detail).not.toContain('?');
+
+  const htmlFetcher = (async () => new Response('<html><head><title>502 Bad Gateway</title></head><body>oops</body></html>', { status: 502 })) as typeof fetch;
+  await expect(requestJson(htmlFetcher, 'https://runtime.invalid/api/kernels'))
+    .rejects.toMatchObject({ code: 'INVALID_RESPONSE', status: 502, detail: 'https://runtime.invalid/api/kernels | 502 Bad Gateway' });
+
+  // Malformed HTML with many unclosed '<' finishes in linear time and long URL preserves suffix
+  const malformed = '<'.repeat(50_000) + ' oops';
+  const startedAt = performance.now();
+  const longHost = `https://${'a'.repeat(120)}.prod.r.colab.dev/api/kernels`;
+  const malformedFetcher = (async () => new Response(malformed, { status: 502 })) as typeof fetch;
+  let malformedErr: ColabError | undefined;
+  try { await requestJson(malformedFetcher, longHost); } catch (error) { malformedErr = error as ColabError; }
+  expect(performance.now() - startedAt).toBeLessThan(1000);
+  expect(malformedErr?.code).toBe('INVALID_RESPONSE');
+  expect(malformedErr?.detail).toContain('/api/kernels');
+  expect([...(malformedErr?.detail ?? '')].length).toBeLessThanOrEqual(160);
+
+  // Surrogate-pair emoji truncation never emits unpaired surrogates and respects the 160-codepoint budget
+  const emojiFetcher = (async () => new Response('404 ' + '😀'.repeat(100), { status: 404 })) as typeof fetch;
+  let emojiErr: ColabError | undefined;
+  try { await requestJson(emojiFetcher, longHost); } catch (error) { emojiErr = error as ColabError; }
+  expect(emojiErr?.detail).toContain('/api/kernels');
+  expect(emojiErr?.detail).toContain('404 😀');
+  expect([...(emojiErr?.detail ?? '')].length).toBeLessThanOrEqual(160);
+  expect(emojiErr?.detail?.isWellFormed()).toBe(true);
+
+  const mock = await peer();
+  const manager = new ColabRuntimeManager(
+    new StudioStore(temp()),
+    (async () => new Response('404 page not found\n', { status: 404 })) as typeof fetch,
+    await seeded(),
+    mock.bridge,
+  );
+  cleanup.push(() => manager.dispose());
+  const state = await manager.start(undefined, { model_source: 'hf_direct' });
+  expect(state.phase).toBe('error');
+  expect(state.actionable_error?.code).toBe('INVALID_RESPONSE');
+  expect(state.actionable_error?.message).toContain('HTTP 404');
+  expect(state.actionable_error?.message).toContain('404 page not found');
+  expect(state.logs.some(line => line.includes('INVALID_RESPONSE (HTTP 404)') && line.includes('404 page not found'))).toBe(true);
 });
 
 it('bypasses the proxy for loopback and echoes the server Close payload in a masked frame', async () => {
