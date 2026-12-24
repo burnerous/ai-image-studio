@@ -1,16 +1,18 @@
 import { FileJson, FolderPlus, Pencil, Plus, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ComfyImport } from '../components/ComfyImport';
 import type { ManageSection } from '../components/Onboarding';
 import { backendLabels, BackendFields, EngineEditor, StyleFields, TemplateFields } from '../components/RegistryEditors';
 import { EditorForm } from '../components/registryFields';
 import { Dialog, Empty, ErrorNotice, Field, SectionHeader, Tabs, Thumb } from '../components/ui';
+import { StudioSelect } from '../components/StudioSelect';
 import { errorText, installPresetPack, listPresetPacks, StudioToolError } from '../lib/client';
 import type { StudioClient } from '../lib/client';
 import type {
   Backend, ComfyWorkflow, Engine, GalleryItem, GalleryPage, PresetPack, Settings, StudioHealth, StudioRegistry, Style, TemplateWorkflow,
 } from '../lib/contracts';
+import { runDirectionalViewTransition, useAnimatedPresence, useCardPointerSpotlight } from '../lib/motion';
 import { defaultAspect } from '../lib/order';
 import { uniqueStyleId } from '../lib/recipes';
 import type { ThumbnailQueue } from '../lib/thumbnails';
@@ -62,6 +64,13 @@ export function ManageTab({
   const [coverPicker, setCoverPicker] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const manageBodyRef = useRef<HTMLDivElement>(null);
+  const pendingSectionRef = useRef<Section>(section);
+  useEffect(() => { pendingSectionRef.current = section; }, [section]);
+  const editorPresence = useAnimatedPresence(editor);
+  const coverPickerPresence = useAnimatedPresence(coverPicker && editor?.type === 'style' ? true : null);
+  const importerPresence = useAnimatedPresence(importer);
+  const deletionPresence = useAnimatedPresence(deletion);
   const activeId = registry.settings.active_backend_id;
   const startingWorkflow = registry.workflows[0];
   const startingEngine = registry.engines.find(({ id }) => id === startingWorkflow?.engine_id) ?? registry.engines[0];
@@ -72,9 +81,17 @@ export function ManageTab({
   }
 
   function changeSection(value: Section) {
-    if (onSectionChange) onSectionChange(value);
-    else setInternalSection(value);
-    setError('');
+    const currentTarget = pendingSectionRef.current;
+    if (value === currentTarget) return;
+    const fromIndex = sections.findIndex(({ id }) => id === currentTarget);
+    const toIndex = sections.findIndex(({ id }) => id === value);
+    const direction = toIndex >= fromIndex ? 'forward' : 'backward';
+    pendingSectionRef.current = value;
+    runDirectionalViewTransition(direction, () => {
+      if (onSectionChange) onSectionChange(value);
+      else setInternalSection(value);
+      setError('');
+    }, manageBodyRef.current, 'manage');
   }
 
   async function transaction(action: () => Promise<unknown>, message: string, complete?: () => void) {
@@ -145,7 +162,7 @@ export function ManageTab({
   const form = { busy, error, onCancel: () => { setError(''); setEditor(null); } };
   return <>
     <Tabs className="sub-tabs" label="配置分类" prefix="manage" items={sections} value={section} onChange={changeSection} />
-    <div className="manage-body" role="tabpanel" id={`manage-panel-${section}`} aria-labelledby={`manage-tab-${section}`}>
+    <div ref={manageBodyRef} className="manage-body" role="tabpanel" id={`manage-panel-${section}`} aria-labelledby={`manage-tab-${section}`}>
       <p className="muted manage-intro">{sectionHints[section]}</p>
       {error && !editor && !deletion && <ErrorNotice>{error}</ErrorNotice>}
       {section === 'styles' && <section className="section">
@@ -207,33 +224,40 @@ export function ManageTab({
         <SettingsPanel registry={registry} health={health} save={saveSettings} notify={notify} ensureOutputDir={ensureOutputDir} />
       </div>}
     </div>
-    {editor && <Dialog drawer title={`${editor.locked ? '编辑' : '新建'}${{
+    {editorPresence.present && <Dialog drawer closing={editorPresence.closing} title={`${editorPresence.present.locked ? '编辑' : '新建'}${{
       style: '画风卡片', workflow: '模板工作流', engine: '底模引擎', backend: '执行后端',
-    }[editor.type]}`} onClose={() => { if (!busy) form.onCancel(); }}>
-      {editor.type === 'engine' ? <EngineEditor engine={editor.value} locked={editor.locked} form={form}
-        save={(value) => void save({ ...editor, value })} /> :
-        <EditorForm {...form} onSubmit={() => void save(editor)}>
-          {editor.type === 'style' && <StyleFields value={editor.value} locked={editor.locked} registry={registry} queue={queue}
-            change={(value) => setEditor({ ...editor, value })} pickCover={() => setCoverPicker(true)} />}
-          {editor.type === 'workflow' && <TemplateFields value={editor.value} locked={editor.locked} registry={registry}
-            change={(value) => setEditor({ ...editor, value })} />}
-          {editor.type === 'backend' && <BackendFields value={editor.value} locked={editor.locked} active={activeId === editor.value.id}
-            change={(value) => setEditor({ ...editor, value })} />}
+    }[editorPresence.present.type]}`} onClose={() => { if (!busy) form.onCancel(); }}>
+      {editorPresence.present.type === 'engine' ? <EngineEditor engine={editorPresence.present.value} locked={editorPresence.present.locked}
+        form={{ ...form, busy: busy || editorPresence.closing }}
+        save={(value) => { if (editor && !editorPresence.closing) void save({ ...editor, type: 'engine', value }); }} /> :
+        <EditorForm {...form} busy={busy || editorPresence.closing} onSubmit={() => { if (editor && !editorPresence.closing) void save(editor); }}>
+          {editorPresence.present.type === 'style' && <StyleFields value={editorPresence.present.value} locked={editorPresence.present.locked} registry={registry} queue={queue}
+            change={(value) => { if (!editorPresence.closing) setEditor((cur) => cur?.type === 'style' ? { ...cur, value } : cur); }}
+            pickCover={() => { if (!editorPresence.closing) setCoverPicker(true); }} />}
+          {editorPresence.present.type === 'workflow' && <TemplateFields value={editorPresence.present.value} locked={editorPresence.present.locked} registry={registry}
+            change={(value) => { if (!editorPresence.closing) setEditor((cur) => cur?.type === 'workflow' ? { ...cur, value } : cur); }} />}
+          {editorPresence.present.type === 'backend' && <BackendFields value={editorPresence.present.value} locked={editorPresence.present.locked} active={activeId === editorPresence.present.value.id}
+            change={(value) => { if (!editorPresence.closing) setEditor((cur) => cur?.type === 'backend' ? { ...cur, value } : cur); }} />}
         </EditorForm>}
     </Dialog>}
-    {coverPicker && editor?.type === 'style' && <CoverPicker call={call} queue={queue} close={() => setCoverPicker(false)}
-      pick={(path) => { setEditor({ ...editor, value: { ...editor.value, cover_image: path } }); setCoverPicker(false); }} />}
-    {importer && <ComfyImport call={call} registry={registry} existing={importer.existing} onClose={() => setImporter(undefined)}
+    {coverPickerPresence.present && <CoverPicker call={call} queue={queue} closing={coverPickerPresence.closing} close={() => setCoverPicker(false)}
+      pick={(path) => {
+        if (!coverPicker || coverPickerPresence.closing) return;
+        setEditor((current) => current?.type === 'style' ? { ...current, value: { ...current.value, cover_image: path } } : current);
+        setCoverPicker(false);
+      }} />}
+    {importerPresence.present && <ComfyImport call={call} registry={registry} existing={importerPresence.present.existing} closing={importerPresence.closing} onClose={() => setImporter(undefined)}
       onSave={async (value) => {
+        if (!importer || importerPresence.closing) return;
         await persist(() => call('studio_import_comfy_api', value), '已保存 ComfyUI 工作流。');
         setImporter(undefined);
       }} />}
-    {deletion && <Dialog title="确认删除" onClose={() => { if (!busy) setDeletion(undefined); }}>
-      <p>删除「{deletion.name}」？</p>
+    {deletionPresence.present && <Dialog title="确认删除" closing={deletionPresence.closing} onClose={() => { if (!busy) setDeletion(undefined); }}>
+      <p>删除「{deletionPresence.present.name}」？</p>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="button-row editor-actions">
-        <button type="button" className="button" disabled={busy} onClick={() => { setDeletion(undefined); setError(''); }}>取消</button>
-        <button type="button" className="button danger" disabled={busy} onClick={() => void remove()}>删除</button>
+        <button type="button" className="button" disabled={busy || deletionPresence.closing} onClick={() => { setDeletion(undefined); setError(''); }}>取消</button>
+        <button type="button" className="button danger" disabled={busy || deletionPresence.closing} onClick={() => { if (deletion && !deletionPresence.closing) void remove(); }}>删除</button>
       </div>
     </Dialog>}
   </>;
@@ -352,10 +376,9 @@ function SettingsPanel({ registry, health, save, notify, ensureOutputDir }: {
         if (!value && key === 'output_dir') { notify('作品输出目录不能为空。', true); return false; }
         return save({ [key]: value });
       }} />)}
-    <Field label="当前后端"><select value={registry.settings.active_backend_id} disabled={saving}
-      onChange={(event) => void apply({ active_backend_id: event.target.value })}>
-      {registry.backends.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-    </select></Field>
+    <Field as="div" label="当前后端"><StudioSelect value={registry.settings.active_backend_id} disabled={saving}
+      options={registry.backends.filter(({ enabled }) => enabled).map(({ id, name }) => ({ value: id, label: name }))}
+      onChange={(value) => void apply({ active_backend_id: value })} /></Field>
     <label className="check"><input type="checkbox" disabled={saving} checked={registry.settings.default_pre_gen_ask}
       onChange={(event) => void apply({ default_pre_gen_ask: event.target.checked })} />默认在生成前追问</label>
   </section>;
@@ -383,16 +406,17 @@ function PathSetting({ value, label, optional, unavailable, action, save }: {
   </Field>;
 }
 
-function CoverPicker({ call, queue, close, pick }: {
-  call: StudioClient; queue: ThumbnailQueue; close: () => void; pick: (path: string) => void;
+function CoverPicker({ call, queue, close, pick, closing }: {
+  call: StudioClient; queue: ThumbnailQueue; close: () => void; pick: (path: string) => void; closing?: boolean;
 }) {
   const fetch = useCallback((page: number, signal: AbortSignal) => call('studio_list_gallery', { page, pageSize: 18 }, { signal }), [call]);
   const gallery = usePages<GalleryItem, GalleryPage>(fetch);
-  return <Dialog title="从最近作品选择封面" onClose={close}>
+  const cardSpotlight = useCardPointerSpotlight();
+  return <Dialog title="从最近作品选择封面" closing={closing} onClose={close}>
     {gallery.error && <ErrorNotice>{gallery.error}</ErrorNotice>}
     {gallery.loading && <p className="status" role="status">正在加载作品…</p>}
     {!gallery.loading && !gallery.items.length && !gallery.error && <Empty>作品目录暂无可选图片。</Empty>}
-    <div className="card-grid gallery-grid">{gallery.items.map((image) => <button className="card" key={image.path} onClick={() => pick(image.path)}>
+    <div className="card-grid gallery-grid" {...cardSpotlight}>{gallery.items.map((image) => <button className="card" key={image.path} onClick={() => pick(image.path)}>
       <Thumb queue={queue} path={image.path} version={image.mtimeMs} /><span className="card-copy"><strong>{image.filename}</strong></span>
     </button>)}</div>
     {gallery.hasMore && <button className="button load-more" disabled={gallery.loading} onClick={gallery.more}>加载更多</button>}

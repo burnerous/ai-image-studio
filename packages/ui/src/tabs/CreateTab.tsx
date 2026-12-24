@@ -6,9 +6,11 @@ import { ColabControls } from '../components/ColabControls';
 import type { ColabHost } from '../components/ColabDrawer';
 import { BackendReadinessCard, findKrea2Engine, getHttpReadinessItems, OnboardingCard, shouldShowOnboardingCard } from '../components/Onboarding';
 import type { ManageSection } from '../components/Onboarding';
-import { Empty, ErrorNotice, Field, SectionHeader, Thumb } from '../components/ui';
+import { Empty, ErrorNotice, Field, HeroGlow, SectionHeader, Thumb } from '../components/ui';
+import { StudioSelect } from '../components/StudioSelect';
 import type { StudioClient } from '../lib/client';
 import type { CharacterEntry, CharacterPage, Settings, StudioBootstrap, StudioHealth } from '../lib/contracts';
+import { useCardPointerSpotlight, useGlideIndicator } from '../lib/motion';
 import { ASPECTS, buildOrder, CHARACTER_STRENGTH, defaultAspect, resolveAspect, selectStyle, supportsAspect } from '../lib/order';
 import type { BackendAction, OrderDraft } from '../lib/order';
 import type { hostActions, SubmissionResult } from '../lib/host';
@@ -89,6 +91,18 @@ export function CreateTab({
   const global = host.surface === 'global';
   const canSubmit = Boolean(order) && !backendChanging && !sending;
   const aspectOptions = [...new Set<string>([...ASPECTS, ...Object.keys(resolutions), aspect])];
+  const categoryKey = category.type === 'category' ? `category:${category.name}` : category.type;
+  const aspectGlide = useGlideIndicator<HTMLDivElement>({
+    activeKey: `${aspect}|${aspectOptions.join(',')}`,
+    selector: '.aspect[aria-pressed="true"]',
+    mode: 'pill',
+  });
+  const pillGlide = useGlideIndicator<HTMLDivElement>({
+    activeKey: `${categoryKey}|${(characters.page?.categories ?? []).join(',')}`,
+    selector: '.pill[aria-pressed="true"]',
+    mode: 'pill',
+  });
+  const cardSpotlight = useCardPointerSpotlight();
   const update = (patch: Partial<OrderDraft>) => setDraft((current) => ({ ...current, ...patch }));
 
   useEffect(() => { setMessageUnsupported(false); }, [host]);
@@ -168,11 +182,12 @@ export function CreateTab({
       onDismiss={() => void handleDismissOnboarding()}
     />}
     <div className={`selector-bar${showEngineAndWorkflow ? '' : ' selector-bar-compact'}`}>
-      <Field label="执行后端"><select value={backendId} disabled={backendChanging}
-        onChange={(event) => void saveSettings({ active_backend_id: event.target.value })}>
-        {!registry.backends.some(({ id, enabled }) => id === backendId && enabled) && <option value={backendId}>{backendId}</option>}
-        {registry.backends.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-      </select></Field>
+      <Field as="div" label="执行后端"><StudioSelect value={backendId} disabled={backendChanging}
+        options={[
+          ...(!registry.backends.some(({ id, enabled }) => id === backendId && enabled) ? [{ value: backendId, label: backendId }] : []),
+          ...registry.backends.filter(({ enabled }) => enabled).map(({ id, name }) => ({ value: id, label: name })),
+        ]}
+        onChange={(value) => void saveSettings({ active_backend_id: value })} /></Field>
       {manual && <div className="selector-toggle">
         <button type="button" className="button text-button" aria-expanded={showAdvancedSelectors}
           onClick={() => setShowAdvancedSelectors((open) => !open)}>
@@ -181,23 +196,28 @@ export function CreateTab({
         </button>
       </div>}
       {showEngineAndWorkflow && <>
-        <Field label="底模引擎"><select value={engine?.id ?? ''} onChange={(event) => {
-          const selected = registry.engines.find(({ id }) => id === event.target.value);
-          const workflow = registry.workflows.find(({ engine_id }) => engine_id === selected?.id);
-          update({ engineId: selected?.id ?? '', workflowId: workflow?.id ?? '', styleId: null,
-            aspect: resolveAspect(aspect, workflow, selected?.aspect_resolutions) });
-        }}>
-          {!engine && <option value="">选择引擎</option>}
-          {registry.engines.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-        </select></Field>
-        <Field label="工作流"><select value={workflows.some(({ id }) => id === draft.workflowId) ? draft.workflowId : ''}
-          onChange={(event) => {
-            const workflow = workflows.find(({ id }) => id === event.target.value);
+        <Field as="div" label="底模引擎"><StudioSelect value={engine?.id ?? ''}
+          placeholder="选择引擎"
+          options={[
+            ...(!engine ? [{ value: '', label: '选择引擎' }] : []),
+            ...registry.engines.map(({ id, name }) => ({ value: id, label: name })),
+          ]}
+          onChange={(value) => {
+            const selected = registry.engines.find(({ id }) => id === value);
+            const workflow = registry.workflows.find(({ engine_id }) => engine_id === selected?.id);
+            update({ engineId: selected?.id ?? '', workflowId: workflow?.id ?? '', styleId: null,
+              aspect: resolveAspect(aspect, workflow, selected?.aspect_resolutions) });
+          }} /></Field>
+        <Field as="div" label="工作流"><StudioSelect value={workflows.some(({ id }) => id === draft.workflowId) ? draft.workflowId : ''}
+          placeholder="选择工作流"
+          options={[
+            { value: '', label: '选择工作流', disabled: true },
+            ...workflows.map(({ id, name }) => ({ value: id, label: name })),
+          ]}
+          onChange={(value) => {
+            const workflow = workflows.find(({ id }) => id === value);
             update({ workflowId: workflow?.id ?? '', styleId: null, aspect: defaultAspect(workflow, engine?.aspect_resolutions) });
-          }}>
-          <option value="" disabled>选择工作流</option>
-          {workflows.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-        </select></Field>
+          }} /></Field>
       </>}
     </div>
     {backend?.type === 'colab_direct' ? <ColabControls key={backend.id} backend={backend} call={call}
@@ -242,11 +262,11 @@ export function CreateTab({
           <div className="filters">
             <label className="search"><Search size={15} aria-hidden="true" /><input type="search" aria-label="搜索画风"
               placeholder="搜索画风或标签" value={styleSearch} onChange={(event) => setStyleSearch(event.target.value)} /></label>
-            <select aria-label="画风标签" value={tags.includes(tag) ? tag : ''} onChange={(event) => setTag(event.target.value)}>
-              <option value="">全部标签</option>{tags.map((value) => <option key={value}>{value}</option>)}
-            </select>
+            <StudioSelect ariaLabel="画风标签" value={tags.includes(tag) ? tag : ''}
+              options={[{ value: '', label: '全部标签' }, ...tags.map((value) => ({ value, label: value }))]}
+              onChange={(value) => setTag(value)} />
           </div>
-          {visibleStyles.length ? <div className="card-grid style-grid">
+          {visibleStyles.length ? <div className="card-grid style-grid" {...cardSpotlight}>
             {visibleStyles.map((style) => <button key={style.id} className="card" aria-pressed={style.id === draft.styleId}
               onClick={() => setDraft((current) => selectStyle(current, style, registry))}>
               <Thumb queue={queue} path={style.cover_image} />
@@ -267,7 +287,8 @@ export function CreateTab({
                 <ChevronRight size={14} aria-hidden="true" />展开查看</button>
             </div>
           </div> : <>
-          <div className="pills" aria-label="角色分类">
+          <div ref={pillGlide.containerRef} className="pills glide-group" aria-label="角色分类">
+            <span ref={pillGlide.indicatorRef} className="glide-pill" aria-hidden="true" />
             <button className="pill" aria-pressed={category.type === 'all'} onClick={() => setCategory(all)}>全部</button>
             {(characters.page?.categories ?? []).map((name) => <button key={name} className="pill"
               aria-pressed={category.type === 'category' && category.name === name}
@@ -293,7 +314,7 @@ export function CreateTab({
             <label className="search"><Search size={15} aria-hidden="true" /><input type="search" aria-label="搜索角色"
               placeholder="搜索角色或触发词" value={characterSearch} onChange={(event) => setCharacterSearch(event.target.value)} /></label>
             {characters.error && <ErrorNotice>{characters.error} <button className="button text-button" onClick={characters.refresh}>重试</button></ErrorNotice>}
-            {visibleCharacters.length > 0 && <div className="card-grid character-grid">
+            {visibleCharacters.length > 0 && <div className="card-grid character-grid" {...cardSpotlight}>
               {visibleCharacters.map((character) => {
                 const selected = draft.characters.some(({ lora_rel }) => lora_rel === character.lora_rel);
                 return <button className="card character-card" key={character.lora_rel} aria-pressed={selected}
@@ -320,7 +341,9 @@ export function CreateTab({
       <section className="section parameters">
         <SectionHeader title="参数与灵感" />
         <fieldset><legend>画幅</legend>
-          <div className="aspect-grid">{aspectOptions.map((ratio) => {
+          <div ref={aspectGlide.containerRef} className="aspect-grid glide-group">
+            <span ref={aspectGlide.indicatorRef} className="glide-pill" aria-hidden="true" />
+            {aspectOptions.map((ratio) => {
             const size = resolutions[ratio];
             const supported = supportsAspect(ratio, resolutions);
             return <button key={ratio} className="aspect" type="button" aria-pressed={ratio === aspect}
@@ -329,9 +352,9 @@ export function CreateTab({
             </button>;
           })}</div>
         </fieldset>
-        <Field label="出图数量"><select value={draft.count} onChange={(event) => update({ count: Number(event.target.value) })}>
-          {[1, 2, 3, 4, 5].map((count) => <option key={count} value={count}>{count} 张</option>)}
-        </select></Field>
+        <Field as="div" label="出图数量"><StudioSelect value={String(draft.count)}
+          options={[1, 2, 3, 4, 5].map((count) => ({ value: String(count), label: `${count} 张` }))}
+          onChange={(value) => update({ count: Number(value) })} /></Field>
         <Field label="场景 / 动作灵感"><textarea rows={5} placeholder="写下你想画的场景、动作或构图…" value={draft.idea}
           onChange={(event) => update({ idea: event.target.value })} /></Field>
         <label className="check"><input type="checkbox" checked={draft.preGenAsk}
@@ -349,10 +372,15 @@ export function CreateTab({
       <div className="button-row">
         {host.canAttach && <button className="button" disabled={!canSubmit} onClick={() => void submit(true)}>
           <Paperclip size={16} aria-hidden="true" />附带配置到输入框</button>}
-        <button className={canMessage ? 'button' : 'button primary'} disabled={!canSubmit} onClick={() => { if (order) void copy(order.json); }}>
-          <Copy size={15} aria-hidden="true" />复制下单 JSON</button>
-        {canMessage && <button className="button primary" disabled={!canSubmit} onClick={() => void submit(false)}>
-          <ArrowUpRight size={17} aria-hidden="true" />{global ? '在新对话中' : '一键'}{manual ? '输出提示词与配方' : '润色并生图'}</button>}
+        {canMessage ? <button className="button" disabled={!canSubmit} onClick={() => { if (order) void copy(order.json); }}>
+          <Copy size={15} aria-hidden="true" />复制下单 JSON</button> : <HeroGlow active={canSubmit}>
+          <button className="button primary" disabled={!canSubmit} onClick={() => { if (order) void copy(order.json); }}>
+            <Copy size={15} aria-hidden="true" />复制下单 JSON</button>
+        </HeroGlow>}
+        {canMessage && <HeroGlow active={canSubmit}>
+          <button className="button primary" disabled={!canSubmit} onClick={() => void submit(false)}>
+            <ArrowUpRight size={17} aria-hidden="true" />{global ? '在新对话中' : '一键'}{manual ? '输出提示词与配方' : '润色并生图'}</button>
+        </HeroGlow>}
       </div>
     </div>
   </>;

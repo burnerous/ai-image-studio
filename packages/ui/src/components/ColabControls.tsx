@@ -1,10 +1,12 @@
 import { RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ColabActionableError, ColabAssignProgress, ColabPhase, ColabStartOptions, ColabStateSnapshot, DirectBackend } from '../lib/contracts';
 import { StudioToolError } from '../lib/client';
+import { useAnimatedPresence } from '../lib/motion';
 import { COLAB_WEB_CREATE_URL, ColabDrawer, WebRuntimeGuide } from './ColabDrawer';
 import type { ColabHost, ColabRun } from './ColabDrawer';
 import { ColabOptions } from './ColabFields';
+import { StudioSelect } from './StudioSelect';
 import { Dialog } from './ui';
 
 const phaseLabels: Record<ColabPhase, string> = {
@@ -106,6 +108,9 @@ export function ColabControls({ backend, backendChanging, retryBootstrap, ...hos
   const [state, setState] = useState<ColabStateSnapshot>();
   const [drawer, setDrawer] = useState<'oauth' | 'drive'>();
   const [confirmStop, setConfirmStop] = useState(false);
+  const drawerPayload = useMemo(() => (drawer && state ? { mode: drawer, state } : null), [drawer, state]);
+  const drawerPresence = useAnimatedPresence(drawerPayload);
+  const confirmStopPresence = useAnimatedPresence(confirmStop ? true : null);
   const [loginUrl, setLoginUrl] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -256,11 +261,14 @@ export function ColabControls({ backend, backendChanging, retryBootstrap, ...hos
         onClick={() => { setMessage(''); void refresh(); }}><RefreshCw size={14} /></button>
     </div>
     <div className="backend-buttons">
-      {!!state?.accounts.length && <select aria-label="Google 账号" value={account ?? ''} disabled={locked || !canStart || !!state.runtime}
-        onChange={event => selectAccount(event.target.value)}>
-        <option value="" disabled>选择账号</option>
-        {state.accounts.map(email => <option key={email}>{email}</option>)}
-      </select>}
+      {!!state?.accounts.length && <StudioSelect compact ariaLabel="Google 账号" value={account ?? ''}
+        disabled={locked || !canStart || !!state.runtime}
+        placeholder="选择账号"
+        options={[
+          { value: '', label: '选择账号', disabled: true },
+          ...state.accounts.map((email) => ({ value: email, label: email })),
+        ]}
+        onChange={(value) => selectAccount(value)} />}
       {(['accelerator', 'launch_profile'] as const).map(field => <ColabOptions key={field} compact field={field}
         disabled={locked || !canStart} value={displayed} patch={fields => setQuick({ ...quick, ...fields })} />)}
       {state && (!state.uv_available || !state.accounts.length
@@ -288,13 +296,14 @@ export function ColabControls({ backend, backendChanging, retryBootstrap, ...hos
       请在浏览器完成 Google Drive 官方授权，再重试挂载。
       <button type="button" className="button" onClick={() => setDrawer('drive')}>查看授权选项</button>
     </div>}
-    {drawer && state && <ColabDrawer {...host} {...{ backend, state, message, run, loginUrl, setLoginUrl }}
-      busy={locked} focusDrive={drawer === 'drive'} onClose={() => setDrawer(undefined)} />}
-    {confirmStop && <Dialog title="确认停止算力？" onClose={() => setConfirmStop(false)}>
+    {drawerPresence.present && <ColabDrawer {...host} {...{ backend, state: state ?? drawerPresence.present.state, message, run, loginUrl, setLoginUrl }}
+      busy={locked || drawerPresence.closing} focusDrive={drawerPresence.present.mode === 'drive'} closing={drawerPresence.closing} onClose={() => setDrawer(undefined)} />}
+    {confirmStopPresence.present && <Dialog title="确认停止算力？" closing={confirmStopPresence.closing} onClose={() => setConfirmStop(false)}>
       <p>将停止 {summary} 并释放运行时。正在生成的任务会中断，临时 SSD 上的文件也会丢失。</p>
       <div className="button-row backend-confirm">
-        <button className="button" type="button" autoFocus onClick={() => setConfirmStop(false)}>取消</button>
-        <button className="button danger" type="button" disabled={!stop || stop.disabled} onClick={() => {
+        <button className="button" type="button" autoFocus disabled={confirmStopPresence.closing} onClick={() => setConfirmStop(false)}>取消</button>
+        <button className="button danger" type="button" disabled={!stop || stop.disabled || confirmStopPresence.closing} onClick={() => {
+          if (!confirmStop || confirmStopPresence.closing) return;
           setConfirmStop(false);
           requestStop(true);
         }}>确认停止算力</button>

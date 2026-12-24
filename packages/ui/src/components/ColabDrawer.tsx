@@ -24,7 +24,7 @@ export function WebRuntimeGuide({ openExternalLink, copy, elapsed }: Pick<ColabH
 }
 type DrawerProps = ColabHost & {
   backend: DirectBackend; state: ColabStateSnapshot; busy: boolean; message: string; run: ColabRun;
-  onClose: () => void; focusDrive: boolean; loginUrl: string; setLoginUrl: (url: string) => void;
+  onClose: () => void; focusDrive: boolean; loginUrl: string; setLoginUrl: (url: string) => void; closing?: boolean;
 };
 const driveChoices: Record<DriveMode, string> = {
   retry_drive: '已完成授权，重试挂载 Drive',
@@ -49,7 +49,7 @@ export function DriveConsent({ state, busy, openExternalLink, copy, resume }: Pi
 }
 
 export function ColabDrawer({ backend, state, call, copy, openExternalLink, saveBackend, run, busy, message,
-  onClose, focusDrive, loginUrl, setLoginUrl }: DrawerProps) {
+  onClose, focusDrive, loginUrl, setLoginUrl, closing }: DrawerProps) {
   const [callback, setCallback] = useState('');
   const [rclone, setRclone] = useState('');
   const [draft, setDraft] = useState(backend);
@@ -86,7 +86,7 @@ export function ColabDrawer({ backend, state, call, copy, openExternalLink, save
     });
   }
 
-  return <Dialog drawer title="Colab 运行抽屉" onClose={onClose}>
+  return <Dialog drawer title="Colab 运行抽屉" closing={closing} onClose={onClose}>
     <div className="colab-drawer">
       {message && <div className="notice warning" role="status">{message}</div>}
       {state.phase === 'waiting_web_runtime' && <WebRuntimeGuide {...{ openExternalLink, copy }} elapsed={state.assign_progress?.elapsed_sec} />}

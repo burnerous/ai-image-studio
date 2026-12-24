@@ -5,6 +5,7 @@ import { parseHttpUrl } from '../../../server/src/httpUrl.js';
 import { AspectField, EditorForm, EngineField, IdentityFields, LoraEditor, WorkflowField } from './registryFields';
 import { Field, Thumb } from './ui';
 import { ColabOptions, RuntimeFields } from './ColabFields';
+import { StudioSelect } from './StudioSelect';
 import { errorText, objectOf } from '../lib/client';
 import type { Backend, Engine, StudioRegistry, Style, TemplateWorkflow } from '../lib/contracts';
 import { defaultAspect } from '../lib/order';
@@ -239,9 +240,9 @@ export function BackendFields({ value, change, locked, active }: EditorProps<Bac
   }
   return <>
     <IdentityFields id={value.id} name={value.name} locked={locked} onChange={patch} />
-    <Field label="后端类型"><select value={value.type} onChange={(event) => change(switchBackendType(value, event.target.value as Backend['type']))}>
-      {Object.entries(backendLabels).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
-    </select></Field>
+    <Field as="div" label="后端类型"><StudioSelect value={value.type}
+      options={Object.entries(backendLabels).map(([key, title]) => ({ value: key, label: title }))}
+      onChange={(next) => change(switchBackendType(value, next as Backend['type']))} /></Field>
     {value.type === 'colab_direct' && <>
       <ColabOptions field="accelerator" value={value} patch={patch} />
       <ColabOptions field="launch_profile" value={value} patch={patch} />

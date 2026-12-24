@@ -1,6 +1,7 @@
 import { Plus, Trash2 } from 'lucide-react';
 import type { FormEvent, ReactNode } from 'react';
 import { ErrorNotice, Field } from './ui';
+import { StudioSelect } from './StudioSelect';
 import type { Engine, Lora, StudioRegistry } from '../lib/contracts';
 
 export const newLora = (): Lora => ({ name: '', strength_model: 0.8, strength_clip: 0.8 });
@@ -40,20 +41,20 @@ export function IdentityFields({ id, name, locked, onChange }: {
 }
 
 export function EngineField({ engines, value, onChange }: { engines: Engine[]; value: string; onChange: (id: string) => void }) {
-  return <Field label="底模引擎"><select required value={value} onChange={(event) => onChange(event.target.value)}>
-    <option value="" disabled>选择引擎</option>
-    {engines.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-  </select></Field>;
+  return <Field as="div" label="底模引擎"><StudioSelect required value={value} placeholder="选择引擎"
+    options={[{ value: '', label: '选择引擎', disabled: true }, ...engines.map(({ id, name }) => ({ value: id, label: name }))]}
+    onChange={onChange} /></Field>;
 }
 
 export function WorkflowField({ registry, engineId, value, onChange }: {
   registry: StudioRegistry; engineId: string; value: string; onChange: (id: string) => void;
 }) {
-  return <Field label="工作流"><select required value={value} onChange={(event) => onChange(event.target.value)}>
-    <option value="" disabled>选择工作流</option>
-    {registry.workflows.filter(({ engine_id }) => engine_id === engineId).map(({ id, name }) =>
-      <option key={id} value={id}>{name}</option>)}
-  </select></Field>;
+  return <Field as="div" label="工作流"><StudioSelect required value={value} placeholder="选择工作流"
+    options={[
+      { value: '', label: '选择工作流', disabled: true },
+      ...registry.workflows.filter(({ engine_id }) => engine_id === engineId).map(({ id, name }) => ({ value: id, label: name })),
+    ]}
+    onChange={onChange} /></Field>;
 }
 
 export function AspectField({ engine, value, onChange }: { engine?: Engine; value: string; onChange: (aspect: string) => void }) {

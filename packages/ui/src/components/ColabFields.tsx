@@ -1,5 +1,6 @@
 import { isProxyUrl } from '../../../server/src/httpUrl.js';
 import type { DirectBackend } from '../lib/contracts';
+import { StudioSelect } from './StudioSelect';
 import { Field } from './ui';
 
 const choices = {
@@ -14,11 +15,10 @@ type Fields = { value: DirectBackend; patch: (fields: Partial<DirectBackend>) =>
 export function ColabOptions({ field, value, patch, compact, disabled }: Fields & {
   field: keyof typeof choices; compact?: boolean; disabled?: boolean;
 }) {
-  const select = <select aria-label={labels[field]} disabled={disabled} value={value[field]}
-    onChange={event => patch({ [field]: event.target.value })}>
-    {Object.entries(choices[field]).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
-  </select>;
-  return compact ? select : <Field label={labels[field]}>{select}</Field>;
+  const select = <StudioSelect compact={compact} ariaLabel={labels[field]} disabled={disabled} value={value[field]}
+    options={Object.entries(choices[field]).map(([key, title]) => ({ value: key, label: title }))}
+    onChange={(next) => patch({ [field]: next })} />;
+  return compact ? select : <Field as="div" label={labels[field]}>{select}</Field>;
 }
 
 export function RuntimeFields({ value, patch }: Fields) {

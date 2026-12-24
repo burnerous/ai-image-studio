@@ -6,6 +6,7 @@ import { errorText } from '../lib/client';
 import type { StudioClient } from '../lib/client';
 import type { GalleryDetail, GalleryItem, GalleryPage, StudioRegistry } from '../lib/contracts';
 import { labelField, recipeLoras, textField } from '../lib/recipes';
+import { useAnimatedPresence, useCardPointerSpotlight } from '../lib/motion';
 import type { ThumbnailQueue } from '../lib/thumbnails';
 import { useDebounced, usePages } from '../lib/usePages';
 
@@ -19,6 +20,8 @@ export function GalleryTab({ registry, call, queue, copy, reuse, saveStyle, open
   const [character, setCharacter] = useState('');
   const [preset, setPreset] = useState('');
   const [selected, setSelected] = useState<GalleryItem>();
+  const selectedPresence = useAnimatedPresence(selected);
+  const cardSpotlight = useCardPointerSpotlight();
   const search = useDebounced(query.trim());
   const characterFilter = useDebounced(character.trim());
   const presetFilter = useDebounced(preset.trim());
@@ -52,7 +55,7 @@ export function GalleryTab({ registry, call, queue, copy, reuse, saveStyle, open
     </div>
     {gallery.page && <p className="muted gallery-count">{gallery.page.total} 张作品</p>}
     {gallery.error && <ErrorNotice>{gallery.error}</ErrorNotice>}
-    {gallery.items.length > 0 && <div className="card-grid gallery-grid">
+    {gallery.items.length > 0 && <div className="card-grid gallery-grid" {...cardSpotlight}>
       {gallery.items.map((image) => <button className="card gallery-card" key={image.path} onClick={() => setSelected(image)}>
         <Thumb queue={queue} path={image.path} version={image.mtimeMs} />
         <span className="card-copy">
@@ -66,7 +69,8 @@ export function GalleryTab({ registry, call, queue, copy, reuse, saveStyle, open
     {!gallery.loading && !gallery.error && !gallery.items.length && <GalleryEmptyState
       hasFilters={hasFilters} manual={manual} outputDir={outputDir} openManage={openManage} />}
     {gallery.hasMore && <button className="button load-more" disabled={gallery.loading} onClick={gallery.more}><ArrowDown size={15} />加载更多</button>}
-    {selected && <GalleryDrawer key={selected.path} image={selected} call={call} queue={queue} close={() => setSelected(undefined)}
+    {selectedPresence.present && <GalleryDrawer key={selectedPresence.present.path} image={selectedPresence.present}
+      closing={selectedPresence.closing} call={call} queue={queue} close={() => setSelected(undefined)}
       copy={copy} reuse={reuse} saveStyle={saveStyle} openOriginal={openOriginal} />}
   </section>;
 }
@@ -83,10 +87,10 @@ export function GalleryEmptyState({ hasFilters, manual, outputDir, openManage }:
   </Empty>;
 }
 
-function GalleryDrawer({ image, call, queue, close, copy, reuse, saveStyle, openOriginal }: {
+function GalleryDrawer({ image, call, queue, close, copy, reuse, saveStyle, openOriginal, closing }: {
   image: GalleryItem; call: StudioClient; queue: ThumbnailQueue; close: () => void; copy: (text: string) => Promise<void>;
   reuse: (detail: GalleryDetail, signal: AbortSignal) => Promise<void>;
-  saveStyle: (detail: GalleryDetail) => void; openOriginal: (path: string) => Promise<void>;
+  saveStyle: (detail: GalleryDetail) => void; openOriginal: (path: string) => Promise<void>; closing?: boolean;
 }) {
   const [detail, setDetail] = useState<GalleryDetail>();
   const [error, setError] = useState('');
@@ -96,6 +100,7 @@ function GalleryDrawer({ image, call, queue, close, copy, reuse, saveStyle, open
   useLayoutEffect(() => () => reuseRequest.current?.abort(), []);
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState('');
+  const openErrorPresence = useAnimatedPresence(openError || null);
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
@@ -152,7 +157,7 @@ function GalleryDrawer({ image, call, queue, close, copy, reuse, saveStyle, open
     finally { setOpening(false); }
   }
 
-  return <Dialog title="作品详情" onClose={closeDrawer} drawer>
+  return <Dialog title="作品详情" onClose={closeDrawer} drawer closing={closing}>
     <div className="detail-media"><Thumb queue={queue} path={image.path} width={640} version={detail?.mtimeMs ?? image.mtimeMs} fit="contain" /></div>
     <div className="detail-heading"><h3>{intent || image.filename}</h3>{intent && <small>{image.filename}</small>}</div>
     {loading && <p className="muted status" role="status">正在读取作品配方…</p>}
@@ -168,13 +173,13 @@ function GalleryDrawer({ image, call, queue, close, copy, reuse, saveStyle, open
       <pre>{prompt}</pre>
     </section>}
     <div className="detail-actions">
-      <button className="button primary" disabled={!detail?.meta || busy} onClick={() => void useRecipe()}>
+      <button className="button primary" disabled={!detail?.meta || busy || closing} onClick={() => { if (!closing) void useRecipe(); }}>
         <RotateCcw size={16} />复用同款配方到下单台</button>
-      <button className="button" disabled={!detail || busy} onClick={() => { if (detail) saveStyle(detail); }}><Save size={16} />一键存为新画风卡片</button>
-      <button className="button" disabled={opening} onClick={() => void showOriginal()}>
+      <button className="button" disabled={!detail || busy || closing} onClick={() => { if (detail && !closing) saveStyle(detail); }}><Save size={16} />一键存为新画风卡片</button>
+      <button className="button" disabled={opening || closing} onClick={() => { if (!closing) void showOriginal(); }}>
         <ArrowUpRight size={17} />在侧边栏打开原图</button>
     </div>
-    {openError && <div className="toast error"><span role="alert">{openError}</span>
+    {openErrorPresence.present && <div className="toast error" data-closing={openErrorPresence.closing ? 'true' : undefined}><span role="alert">{openErrorPresence.present}</span>
       <button className="button icon-button" aria-label="关闭通知" onClick={() => setOpenError('')}><X size={16} /></button>
     </div>}
   </Dialog>;

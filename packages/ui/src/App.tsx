@@ -9,6 +9,7 @@ import type { StudioClient } from './lib/client';
 import type { CharacterEntry, GalleryDetail, Settings, StudioBootstrap, StudioHealth, StudioRegistry, Style } from './lib/contracts';
 import { attachOrder, isUnsupportedAction, openExternalLink, openOriginalInSidePane, sendBackendAction, sendOrder, useStudioHost } from './lib/host';
 import type { SubmissionResult } from './lib/host';
+import { cancelDirectionalViewTransition, runDirectionalViewTransition, useAnimatedPresence } from './lib/motion';
 import { buildBackendAction, buildOrder, initialOrder } from './lib/order';
 import type { BackendAction, OrderDraft } from './lib/order';
 import { galleryToOrder, galleryToStyle, reuseNotice } from './lib/recipes';
@@ -116,6 +117,12 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
   const queue = useMemo(() => new ThumbnailQueue(call), [call]);
   const pendingWrite = useRef<Promise<void>>(Promise.resolve());
   const main = useRef<HTMLElement>(null);
+  const workspace = useRef<HTMLDivElement>(null);
+  const pendingTabRef = useRef<Tab>(tab);
+  useEffect(() => { pendingTabRef.current = tab; }, [tab]);
+  const guidePresence = useAnimatedPresence(guideOpen ? true : null);
+  const toastPresence = useAnimatedPresence(toast);
+  const copyPresence = useAnimatedPresence(copyText);
 
   const notify = useCallback((text: string, error = false) => setToast({ text, error }), []);
   useEffect(() => {
@@ -214,16 +221,36 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
   }
 
   function changeTab(destination: Tab) {
-    if (destination === tab) return;
-    setStyleSeed(null);
-    setTab(destination);
+    const currentTarget = pendingTabRef.current;
+    if (destination === currentTarget) return;
+    const fromIndex = tabs.findIndex(({ id }) => id === currentTarget);
+    const toIndex = tabs.findIndex(({ id }) => id === destination);
+    const direction = toIndex >= fromIndex ? 'forward' : 'backward';
+    pendingTabRef.current = destination;
+    runDirectionalViewTransition(direction, () => {
+      setStyleSeed(null);
+      setTab(destination);
+    }, workspace.current);
     main.current?.scrollTo({ top: 0 });
   }
 
-  function openManage(section: ManageSection) {
-    setStyleSeed(null);
-    setManageSection(section);
-    setTab('manage');
+  function openManage(section: ManageSection, seed: Style | null = null) {
+    const currentTarget = pendingTabRef.current;
+    const fromIndex = tabs.findIndex(({ id }) => id === currentTarget);
+    const toIndex = tabs.findIndex(({ id }) => id === 'manage');
+    const direction = toIndex >= fromIndex ? 'forward' : 'backward';
+    const commit = () => {
+      setStyleSeed(seed);
+      setManageSection(section);
+      setTab('manage');
+    };
+    if (currentTarget !== 'manage') {
+      pendingTabRef.current = 'manage';
+      runDirectionalViewTransition(direction, commit, workspace.current);
+    } else {
+      cancelDirectionalViewTransition('workspace');
+      commit();
+    }
     main.current?.scrollTo({ top: 0 });
   }
 
@@ -333,8 +360,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
 
   function saveStyle(detail: GalleryDetail) {
     if (!data) return;
-    openManage('styles');
-    setStyleSeed(galleryToStyle(detail, data.registry));
+    openManage('styles', galleryToStyle(detail, data.registry));
   }
 
   async function openOriginal(path: string) {
@@ -361,7 +387,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
       <Tabs items={tabs} value={tab} onChange={changeTab} label="工作台" prefix="studio" className="main-tabs" />
     </header>
     <main ref={main} className="shell-main">
-      <div className="workspace" role="tabpanel" id={`studio-panel-${tab}`} aria-labelledby={`studio-tab-${tab}`}>
+      <div ref={workspace} className="workspace" role="tabpanel" id={`studio-panel-${tab}`} aria-labelledby={`studio-tab-${tab}`}>
         {!data && (startupError ? <div className="section">
           <ErrorNotice>{startupError}</ErrorNotice>
           <button className="button" onClick={() => {
@@ -387,20 +413,22 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
           copy={copy} reuse={reuse} saveStyle={saveStyle} openOriginal={openOriginal} openManage={openManage} />}
       </div>
     </main>
-    {guideOpen && <GuideDrawer
+    {guidePresence.present && <GuideDrawer
       onboardingDismissed={Boolean(data?.registry.settings.onboarding_dismissed)}
+      closing={guidePresence.closing}
       onClose={() => setGuideOpen(false)}
       onOpenManage={openManage}
       onReopenOnboarding={() => void saveSettings({ onboarding_dismissed: false })}
     />}
-    {toast && <div className={`toast ${toast.error ? 'error' : ''}`}>
-      {toast.error && <CircleAlert size={17} aria-hidden="true" />}
-      <span role={toast.error ? 'alert' : 'status'}>{toast.text}</span>
+    {toastPresence.present && <div className={`toast ${toastPresence.present.error ? 'error' : ''}`}
+      data-closing={toastPresence.closing ? 'true' : undefined}>
+      {toastPresence.present.error && <CircleAlert size={17} aria-hidden="true" />}
+      <span role={toastPresence.present.error ? 'alert' : 'status'}>{toastPresence.present.text}</span>
       <button className="button icon-button" aria-label="关闭通知" onClick={() => setToast(null)}><X size={16} /></button>
     </div>}
-    {copyText !== null && <Dialog title="手动复制" onClose={() => setCopyText(null)}>
+    {copyPresence.present !== null && <Dialog title="手动复制" closing={copyPresence.closing} onClose={() => setCopyText(null)}>
       <Field label="宿主限制了剪贴板写入，请复制以下内容。">
-        <textarea className="code-input" readOnly rows={10} value={copyText} autoFocus onFocus={(event) => event.currentTarget.select()} />
+        <textarea className="code-input" readOnly rows={10} value={copyPresence.present} autoFocus onFocus={(event) => event.currentTarget.select()} />
       </Field>
     </Dialog>}
   </div>;

@@ -2,14 +2,15 @@ import { FileJson, ScanLine } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { EditorForm, EngineField, IdentityFields } from './registryFields';
 import { Dialog, ErrorNotice, Field } from './ui';
+import { StudioSelect } from './StudioSelect';
 import { errorText } from '../lib/client';
 import type { StudioClient } from '../lib/client';
 import type { ComfyInspection, ComfyWorkflow, NodeMapping, StudioRegistry, StudioTools } from '../lib/contracts';
 
 type ImportArgs = StudioTools['studio_import_comfy_api'][0];
 
-export function ComfyImport({ call, registry, existing, onSave, onClose }: {
-  call: StudioClient; registry: StudioRegistry; existing?: ComfyWorkflow; onSave: (value: ImportArgs) => Promise<void>; onClose: () => void;
+export function ComfyImport({ call, registry, existing, onSave, onClose, closing }: {
+  call: StudioClient; registry: StudioRegistry; existing?: ComfyWorkflow; onSave: (value: ImportArgs) => Promise<void>; onClose: () => void; closing?: boolean;
 }) {
   const [raw, setRaw] = useState(() => existing ? JSON.stringify(existing.raw_api_json, null, 2) : '');
   const [id, setId] = useState(existing?.id ?? '');
@@ -81,7 +82,7 @@ export function ComfyImport({ call, registry, existing, onSave, onClose }: {
     }
   }
 
-  return <Dialog title={existing ? '检查与编辑 ComfyUI 工作流' : '导入 ComfyUI workflow_api.json'} onClose={() => { if (!busy) onClose(); }}>
+  return <Dialog title={existing ? '检查与编辑 ComfyUI 工作流' : '导入 ComfyUI workflow_api.json'} closing={closing} onClose={() => { if (!busy) onClose(); }}>
     <EditorForm busy={busy} error={error} onCancel={onClose} onSubmit={() => void save()} saveLabel={existing ? '保存映射' : '导入工作流'}>
       <IdentityFields id={id} name={name} locked={Boolean(existing)} onChange={(patch) => {
         if ('name' in patch) setName(patch.name);
@@ -135,27 +136,33 @@ function MappingFields({ inspection, value, change }: {
         const preferred = new Set(inspection.candidates[candidates].map((node) => typeof node === 'string' ? node : node.node_id));
         const nodes = [...inspection.nodes].sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)));
         return <div className="fields" key={key}>
-          <Field label={label}><select required={required} value={value[key] ?? ''} onChange={(event) => {
-            const id = event.target.value || undefined;
-            const next = { ...value, [key]: id };
-            if (key === 'prompt_node_id') next.prompt_field = fieldsFor('prompt', id)[0];
-            if (key === 'seed_node_id') next.seed_field = fieldsFor('seed', id)[0];
-            change(next);
-          }}>
-            <option value="">{required ? '选择节点' : '不绑定'}</option>
-            {nodes.map((node) => <option key={node.id} value={node.id}>
-              #{node.id} · {node.title || node.class_type}{preferred.has(node.id) ? '（检测到）' : ''}</option>)}
-          </select></Field>
-          {key === 'prompt_node_id' && value.prompt_node_id && <Field label="提示词字段"><select required value={value.prompt_field ?? ''}
-            onChange={(event) => change({ ...value, prompt_field: event.target.value })}>
-            <option value="">选择字段</option>
-            {fieldsFor('prompt', value.prompt_node_id).map((field) => <option key={field}>{field}</option>)}
-          </select></Field>}
-          {key === 'seed_node_id' && value.seed_node_id && <Field label="种子字段"><select value={value.seed_field ?? ''}
-            onChange={(event) => change({ ...value, seed_field: event.target.value || undefined })}>
-            <option value="">由服务端识别（seed / noise_seed）</option>
-            {fieldsFor('seed', value.seed_node_id).map((field) => <option key={field}>{field}</option>)}
-          </select></Field>}
+          <Field as="div" label={label}><StudioSelect required={required} value={value[key] ?? ''}
+            options={[
+              { value: '', label: required ? '选择节点' : '不绑定' },
+              ...nodes.map((node) => ({
+                value: node.id,
+                label: `#${node.id} · ${node.title || node.class_type}${preferred.has(node.id) ? '（检测到）' : ''}`,
+              })),
+            ]}
+            onChange={(nextVal) => {
+              const id = nextVal || undefined;
+              const next = { ...value, [key]: id };
+              if (key === 'prompt_node_id') next.prompt_field = fieldsFor('prompt', id)[0];
+              if (key === 'seed_node_id') next.seed_field = fieldsFor('seed', id)[0];
+              change(next);
+            }} /></Field>
+          {key === 'prompt_node_id' && value.prompt_node_id && <Field as="div" label="提示词字段"><StudioSelect required value={value.prompt_field ?? ''}
+            options={[
+              { value: '', label: '选择字段' },
+              ...fieldsFor('prompt', value.prompt_node_id).map((field) => ({ value: field, label: field })),
+            ]}
+            onChange={(field) => change({ ...value, prompt_field: field })} /></Field>}
+          {key === 'seed_node_id' && value.seed_node_id && <Field as="div" label="种子字段"><StudioSelect value={value.seed_field ?? ''}
+            options={[
+              { value: '', label: '由服务端识别（seed / noise_seed）' },
+              ...fieldsFor('seed', value.seed_node_id).map((field) => ({ value: field, label: field })),
+            ]}
+            onChange={(field) => change({ ...value, seed_field: field || undefined })} /></Field>}
         </div>;
       })}
     </div>

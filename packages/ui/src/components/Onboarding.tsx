@@ -199,18 +199,19 @@ export function BackendReadinessCard({
 }
 
 export function GuideDrawer({
-  onboardingDismissed, onClose, onOpenManage, onReopenOnboarding,
+  onboardingDismissed, onClose, onOpenManage, onReopenOnboarding, closing,
 }: {
   onboardingDismissed: boolean;
   onClose: () => void;
   onOpenManage: (section: ManageSection) => void;
   onReopenOnboarding: () => void;
+  closing?: boolean;
 }) {
   function jump(section: ManageSection) {
     onClose();
     onOpenManage(section);
   }
-  return <Dialog drawer title="新手使用指南" onClose={onClose}>
+  return <Dialog drawer title="新手使用指南" closing={closing} onClose={onClose}>
     <section className="guide-section">
       <h3>1. 先弄懂：这个插件能做什么？</h3>
       <p><strong>AI Image Studio</strong> 是 Antigravity 里的可视化 AI 出图工作台。你在这里点选画风、比例和想法，点击下单后由 <strong>Agent</strong> 负责润色英文提示词，并按你选的「执行后端」执行：</p>

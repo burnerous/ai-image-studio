@@ -2,6 +2,7 @@ import { ExternalLink, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { parseHttpUrl } from '../../../server/src/httpUrl.js';
 import type { Backend, BackendStatusEntry } from '../lib/contracts';
+import { useAnimatedPresence } from '../lib/motion';
 import type { BackendAction } from '../lib/order';
 import { Dialog } from './ui';
 
@@ -22,6 +23,7 @@ export function BackendControls({ backend, snapshot, global, backendChanging, re
 }) {
   const [pending, setPending] = useState<'check' | 'stop' | 'open'>();
   const [confirmStop, setConfirmStop] = useState(false);
+  const confirmStopPresence = useAnimatedPresence(confirmStop ? true : null);
   const status = snapshot?.status ?? 'unknown';
   const pillLabel = status === 'ready' && snapshot?.source === 'http_probe' ? '服务可达' : statusLabels[status];
   const placeholderUrl = backend.type === 'http_comfy'
@@ -81,12 +83,13 @@ export function BackendControls({ backend, snapshot, global, backendChanging, re
       {backend.type === 'colab_drive' && <button type="button" className="button backend-stop" disabled={unavailable}
         onClick={() => setConfirmStop(true)}>{conversation}查看停机指引</button>}
     </div>
-    {confirmStop && <Dialog title="旧版 Colab 后端停机指引" onClose={() => setConfirmStop(false)}>
+    {confirmStopPresence.present && <Dialog title="旧版 Colab 后端停机指引" closing={confirmStopPresence.closing} onClose={() => setConfirmStop(false)}>
       <p className="backend-target">后端 <strong>{backend.name}</strong></p>
       <p>插件不会自动停机。请在 Colab 中断开并删除运行时；这会中断正在进行的生图。</p>
       <div className="button-row backend-confirm">
-        <button type="button" className="button" autoFocus onClick={() => setConfirmStop(false)}>取消</button>
-        <button type="button" className="button danger" disabled={unavailable} onClick={() => {
+        <button type="button" className="button" autoFocus disabled={confirmStopPresence.closing} onClick={() => setConfirmStop(false)}>取消</button>
+        <button type="button" className="button danger" disabled={unavailable || confirmStopPresence.closing} onClick={() => {
+          if (!confirmStop || confirmStopPresence.closing) return;
           setConfirmStop(false);
           void run('stop', () => onBackendAction(backend.id, 'stop'));
         }}>{conversation}获取指引</button>
