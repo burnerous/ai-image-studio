@@ -8,6 +8,7 @@ import { assertSafeComfySeeds, hasUnsafeComfySeeds, inspectComfyApi, parseComfyA
 import { emptyBackendInventory } from './defaults.js';
 import { StudioError } from './errors.js';
 import { listPresetPacks, mergePresetPack } from './presets-pack.js';
+import { fitInventoryToBudget, mergeWithPreviousInventory, preflightComfyBackend } from './preflight.js';
 import { probeHttpBackend } from './probe.js';
 import { bridgeMessage, ColabRuntimeManager } from './colab/manager.js';
 import type { ColabBridge } from './colab/bridge-cli.js';
@@ -94,6 +95,29 @@ function getInventory(inventory: RemoteInventory, backendId: string): BackendInv
   return Object.hasOwn(inventory, backendId) ? inventory[backendId] : emptyBackendInventory();
 }
 
+export function scopeColabInventory(
+  backends: readonly Registry['backends'][number][],
+  activeEndpoints: Readonly<Record<string, string>>,
+  localInventories: ReadonlyMap<string, { endpoint: string; inventory: BackendInventory }>,
+  inventory: RemoteInventory,
+): RemoteInventory {
+  let changed = false;
+  const scoped: RemoteInventory = { ...inventory };
+  for (const backend of backends) {
+    if (backend.type !== 'colab_direct') continue;
+    const live = activeEndpoints[backend.id];
+    const entry = localInventories.get(backend.id);
+    if (live && entry && entry.endpoint === live) {
+      scoped[backend.id] = entry.inventory;
+      changed = true;
+    } else if (Object.hasOwn(scoped, backend.id)) {
+      delete scoped[backend.id];
+      changed = true;
+    }
+  }
+  return changed ? scoped : inventory;
+}
+
 function bootstrapContext(registry: Registry, inventory: RemoteInventory, statuses: BackendStatuses) {
   const backend = getBackend(registry);
   const backend_status = getBackendStatus(statuses, backend.id) ?? null;
@@ -174,9 +198,15 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   const store = new StudioStore(options.dataDir ?? resolveDataDir());
   await store.initialize();
   const thumbnails = new ThumbnailService(store.dataDir);
-  const server = new McpServer({ name: 'ai-image-studio', version: '0.3.6' });
+  const server = new McpServer({ name: 'ai-image-studio', version: '0.4.0' });
   const colab = new ColabRuntimeManager(store, options.fetchImpl, undefined, options.colabBridge);
-  server.server.onclose = () => colab.dispose();
+  const colabInventories = new Map<string, { endpoint: string; inventory: BackendInventory }>();
+  const liveRemoteInventory = (registry: Registry, inventory: RemoteInventory) =>
+    scopeColabInventory(registry.backends, colab.activeEndpoints(registry.backends), colabInventories, inventory);
+  server.server.onclose = () => {
+    colabInventories.clear();
+    return colab.dispose();
+  };
   const serverDir = options.serverDir ?? dirname(fileURLToPath(import.meta.url));
   const pluginRoot = resolve(serverDir, '..', '..');
   const devBundleRoot = resolve(serverDir, '..', '..', '..', 'plugin-bundle');
@@ -301,14 +331,19 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     input => colab.switchTransport(input.backendId, input.transport));
   tool('studio_colab_stop', 'Cancel acquisition only or stop and release Colab.',
     colabTarget.extend({ cancel_only: z.boolean().optional() }),
-    input => colab.stopRuntime(input.backendId, { cancelOnly: input.cancel_only }));
+    async (input) => {
+      const snapshot = await colab.stopRuntime(input.backendId, { cancelOnly: input.cancel_only });
+      if (!input.cancel_only) colabInventories.delete(snapshot.backendId);
+      return snapshot;
+    });
 
   tool('get_studio_config', 'Read the Studio configuration.', z.object({}), async () => {
     const { registry, remoteInventory, backendStatuses } = await store.initialize();
-    const context = bootstrapContext(registry, remoteInventory, backendStatuses);
+    const scopedInventory = liveRemoteInventory(registry, remoteInventory);
+    const context = bootstrapContext(registry, scopedInventory, backendStatuses);
     const projected = projectBootstrapRegistry(registry, context);
     const endpoints = colab.activeEndpoints(registry.backends);
-    const metadata = { remote_inventory: remoteInventory, backend_statuses: backendStatuses,
+    const metadata = { remote_inventory: scopedInventory, backend_statuses: backendStatuses,
       ...(Object.keys(endpoints).length && { colab_active_endpoints: endpoints }) };
     const full = { ...projected, ...metadata };
     if (resultBytes(JSON.stringify(full), full) < RESULT_LIMIT) return full;
@@ -320,6 +355,32 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     inventory: backendInventorySchema.partial(),
     mode: z.enum(['merge', 'replace']).default('merge'),
   }), async ({ backendId, inventory, mode }) => {
+    const initial = await store.initialize();
+    const initialBackend = getBackend(initial.registry, backendId);
+    if (initialBackend.type === 'colab_direct') {
+      const liveColab = colab.activeEndpoints([initialBackend])[initialBackend.id];
+      const existing = colabInventories.get(backendId);
+      const previous = mode === 'merge' && liveColab && existing?.endpoint === liveColab
+        ? existing.inventory
+        : emptyBackendInventory();
+      const merge = (key: keyof BackendInventory) => [...new Set([...previous[key], ...(inventory[key] ?? [])].map(forwardSlashes))];
+      const next = backendInventorySchema.parse({
+        core_models: merge('core_models'),
+        style_loras: merge('style_loras'),
+        character_loras: merge('character_loras'),
+      });
+      if (backendId === initial.registry.settings.active_backend_id) {
+        const scoped = { ...liveRemoteInventory(initial.registry, initial.remoteInventory), [backendId]: next };
+        checkRegistryBudget(initial.registry, scoped, initial.backendStatuses);
+      }
+      if (liveColab) colabInventories.set(backendId, { endpoint: liveColab, inventory: next });
+      else colabInventories.delete(backendId);
+      return {
+        backend_id: backendId, mode,
+        counts: { core_models: next.core_models.length, style_loras: next.style_loras.length, character_loras: next.character_loras.length },
+        updated_at: new Date().toISOString(),
+      };
+    }
     const updated = await store.updateInventory((draft, registry, statuses) => {
       getBackend(registry, backendId);
       const previous = mode === 'merge' ? getInventory(draft, backendId) : emptyBackendInventory();
@@ -366,9 +427,105 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     return { backend_id: backend.id, ...probe, updated_at: saved.updated_at };
   });
 
+  tool('studio_preflight_backend', 'Preflighted the ComfyUI backend and synced remote inventory.', z.object({
+    backendId: idSchema.optional(),
+    workflowId: idSchema.optional(),
+    styleId: idSchema.nullable().optional(),
+    characters: z.array(pathSchema).max(8).optional(),
+  }), async ({ backendId, workflowId, styleId, characters }) => {
+    const { registry, remoteInventory } = await store.initialize();
+    if (backendId !== undefined) assertActiveBackend(registry, backendId);
+    const backend = getBackend(registry, backendId);
+    if (!backend.enabled) throw new StudioError('backend_disabled', '此后端已停用。');
+    let baseUrl: string;
+    if (backend.type === 'colab_direct') {
+      const endpoint = colab.activeEndpoints([backend])[backend.id];
+      if (!endpoint) throw new StudioError('colab_not_ready', 'Colab 运行时未启动，请先在面板点击「一键启动」。');
+      baseUrl = endpoint;
+    } else if (backend.type === 'http_comfy') {
+      baseUrl = backend.base_url;
+    } else {
+      throw new StudioError('preflight_not_supported', '此后端不支持 ComfyUI 模型预检。');
+    }
+    const localCharacters = registry.settings.local_loras_dir
+      ? await scanCharacters(registry.settings.local_loras_dir, remoteInventory, backend.id).catch(() => [])
+      : [];
+    const run = await preflightComfyBackend({
+      backendId: backend.id,
+      baseUrl,
+      registry,
+      workflowId,
+      styleId,
+      characters,
+      localCharacterRels: localCharacters.map(({ lora_rel }) => lora_rel),
+      fetchImpl: options.fetchImpl,
+    });
+    let fitted = { inventory: run.rawInventory, truncated: false };
+    if (backend.type === 'colab_direct') {
+      const currentDocs = await store.initialize();
+      assertActiveBackend(currentDocs.registry, backend.id);
+      const current = getBackend(currentDocs.registry, backend.id);
+      if (!sameBackendEndpoint(backend, current)) throw new StudioError('backend_changed', '后端配置已更改，请重新预检。');
+      const liveEndpoint = colab.activeEndpoints([current])[backend.id];
+      if (!liveEndpoint || liveEndpoint !== baseUrl) {
+        throw new StudioError('backend_changed', 'Colab 运行时已变更或停止，请重新预检。');
+      }
+      const existing = colabInventories.get(backend.id);
+      const previous = existing?.endpoint === baseUrl ? existing.inventory : emptyBackendInventory();
+      const merged = mergeWithPreviousInventory(previous, run.rawInventory, run.refreshed);
+      const emptyDraft = { ...liveRemoteInventory(currentDocs.registry, currentDocs.remoteInventory), [backend.id]: emptyBackendInventory() };
+      const baseWire = JSON.stringify(successResult(
+        BOOTSTRAP_DESCRIPTION,
+        { ...bootstrapRegistry(currentDocs.registry, true), ...bootstrapContext(currentDocs.registry, emptyDraft, currentDocs.backendStatuses) },
+      ));
+      const rawHeadroom = Math.max(0, BOOTSTRAP_LIMIT - Buffer.byteLength(baseWire, 'utf8') - 1);
+      const editReserve = Math.min(2_048, Math.floor(rawHeadroom / 2));
+      const remainingBytes = Math.max(0, rawHeadroom - editReserve);
+      fitted = fitInventoryToBudget(merged, run.priorityTiers, remainingBytes);
+      checkRegistryBudget(currentDocs.registry, { ...emptyDraft, [backend.id]: fitted.inventory }, currentDocs.backendStatuses);
+      colabInventories.set(backend.id, { endpoint: baseUrl, inventory: fitted.inventory });
+    } else {
+      await store.updateInventory((draft, currentRegistry, statuses) => {
+        assertActiveBackend(currentRegistry, backend.id);
+        const current = getBackend(currentRegistry, backend.id);
+        if (!sameBackendEndpoint(backend, current)) throw new StudioError('backend_changed', '后端配置已更改，请重新预检。');
+        const previous = getInventory(draft, backend.id);
+        const merged = mergeWithPreviousInventory(previous, run.rawInventory, run.refreshed);
+        const emptyDraft = { ...draft, [backend.id]: emptyBackendInventory() };
+        const baseWire = JSON.stringify(successResult(
+          BOOTSTRAP_DESCRIPTION,
+          { ...bootstrapRegistry(currentRegistry, true), ...bootstrapContext(currentRegistry, emptyDraft, statuses) },
+        ));
+        const rawHeadroom = Math.max(0, BOOTSTRAP_LIMIT - Buffer.byteLength(baseWire, 'utf8') - 1);
+        // Reserve up to 2 KiB for subsequent settings/status updates without discarding small inventories when headroom is tight.
+        const editReserve = Math.min(2_048, Math.floor(rawHeadroom / 2));
+        const remainingBytes = Math.max(0, rawHeadroom - editReserve);
+        fitted = fitInventoryToBudget(merged, run.priorityTiers, remainingBytes);
+        draft[backend.id] = fitted.inventory;
+        checkRegistryBudget(currentRegistry, draft, statuses);
+      });
+    }
+    const persistedTotalLoras = fitted.inventory.style_loras.length + fitted.inventory.character_loras.length;
+    const summary = fitted.truncated
+      ? `${run.result.summary}（按预算同步 ${fitted.inventory.core_models.length} 底模 / ${persistedTotalLoras} LoRA）`
+      : run.result.summary;
+    return {
+      ...run.result,
+      summary,
+      inventory_truncated: fitted.truncated,
+      counts: {
+        ...run.result.counts,
+        core_models: fitted.inventory.core_models.length,
+        style_loras: fitted.inventory.style_loras.length,
+        character_loras: fitted.inventory.character_loras.length,
+      },
+    };
+  });
+
   tool('studio_bootstrap', BOOTSTRAP_DESCRIPTION, z.object({}), async () => {
     const { registry, remoteInventory, backendStatuses } = await store.initialize();
-    const context = bootstrapContext(registry, remoteInventory, backendStatuses);
+    const scopedInventory = liveRemoteInventory(registry, remoteInventory);
+    const context = bootstrapContext(registry, scopedInventory, backendStatuses);
     const projected = projectBootstrapRegistry(registry, context);
     checkBootstrapBudget(projected, context);
     return { ...projected, ...context };
@@ -379,7 +536,8 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   }), async ({ backendId, page, pageSize }) => {
     const { registry, remoteInventory } = await store.initialize();
     const backend = getBackend(registry, backendId);
-    const characters = await scanCharacters(registry.settings.local_loras_dir, remoteInventory, backend.id);
+    const scopedInventory = liveRemoteInventory(registry, remoteInventory);
+    const characters = await scanCharacters(registry.settings.local_loras_dir, scopedInventory, backend.id);
     const total = characters.length;
     const categories = [...new Set(characters.map(({ category }) => category))];
     const metadata = { backendId: backend.id, total, categories };
@@ -468,6 +626,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     }, backend, overwrite));
   tool('studio_delete_backend', 'Processed the backend deletion.', byId, async ({ id }) => {
     requireStopped(id);
+    colabInventories.delete(id);
     return { id, deleted: await store.deleteBackend(id) };
   });
 

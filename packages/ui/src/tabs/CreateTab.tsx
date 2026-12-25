@@ -1,18 +1,19 @@
-import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, FolderPlus, Paperclip, Search, SlidersHorizontal, TriangleAlert } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { ArrowUpRight, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FolderPlus, Paperclip, RotateCcw, Search, SlidersHorizontal, TriangleAlert, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { BackendControls } from '../components/BackendControls';
 import { ColabControls } from '../components/ColabControls';
-import type { ColabHost } from '../components/ColabDrawer';
 import { BackendReadinessCard, findKrea2Engine, getHttpReadinessItems, OnboardingCard, shouldShowOnboardingCard } from '../components/Onboarding';
 import type { ManageSection } from '../components/Onboarding';
 import { Empty, ErrorNotice, Field, HeroGlow, SectionHeader, Thumb } from '../components/ui';
 import { StudioSelect } from '../components/StudioSelect';
 import type { StudioClient } from '../lib/client';
-import type { CharacterEntry, CharacterPage, Settings, StudioBootstrap, StudioHealth } from '../lib/contracts';
+import type { Backend, CharacterEntry, CharacterPage, Settings, StudioBootstrap, StudioHealth } from '../lib/contracts';
 import { useCardPointerSpotlight, useGlideIndicator } from '../lib/motion';
-import { ASPECTS, buildOrder, CHARACTER_STRENGTH, defaultAspect, resolveAspect, selectStyle, supportsAspect } from '../lib/order';
+import { ASPECTS, buildOrder, CHARACTER_STRENGTH, defaultAspect, inventoryHasCharacter, parseOrderSeed, resolveAspect, selectStyle, supportsAspect } from '../lib/order';
 import type { BackendAction, OrderDraft } from '../lib/order';
+import { createPreflightCoordinator } from '../lib/preflight';
+import type { PreflightViewState } from '../lib/preflight';
 import type { hostActions, SubmissionResult } from '../lib/host';
 import type { ThumbnailQueue } from '../lib/thumbnails';
 import { usePages } from '../lib/usePages';
@@ -24,6 +25,10 @@ const none: Category = { type: 'none' };
 
 const EXAMPLE_IDEA = '雨后黄昏的复古街角咖啡馆，暖色橱窗灯光映在湿润石板路上，一只橘猫蹲在窗边看雨';
 
+export function resolveAdvancedOpen(currentOpen: boolean, prevHasValues: boolean, nextHasValues: boolean): boolean {
+  return !prevHasValues && nextHasValues ? true : currentOpen;
+}
+
 export function CreateTab({
   data, health, draft, setDraft, call, queue, host, saveSettings, saveBackend, onSubmit, copy,
   inventoryStale, backendChanging, refreshing, retryBootstrap,
@@ -33,10 +38,11 @@ export function CreateTab({
   data: StudioBootstrap; health?: StudioHealth; draft: OrderDraft; setDraft: Dispatch<SetStateAction<OrderDraft>>;
   call: StudioClient; queue: ThumbnailQueue; host: ReturnType<typeof hostActions>;
   saveSettings: (settings: Partial<Settings>) => Promise<boolean>;
-  saveBackend: ColabHost['saveBackend'];
+  saveBackend: (backend: Backend, message?: string) => Promise<void>;
   onSubmit: (order: Order, attach: boolean, preferNew: boolean) => Promise<SubmissionResult>;
   copy: (text: string) => Promise<void>;
-  inventoryStale: boolean; backendChanging: boolean; refreshing: boolean; retryBootstrap: () => Promise<void>;
+  inventoryStale: boolean; backendChanging: boolean; refreshing: boolean;
+  retryBootstrap: (options?: { silent?: boolean; forceNew?: boolean }) => Promise<boolean>;
   probeBackend: (backendId: string) => Promise<void>; openLaunchPage: (url: string) => Promise<void>;
   onBackendAction: (backendId: string, action: BackendAction) => Promise<void>;
   openManage?: (section: ManageSection) => void;
@@ -68,19 +74,64 @@ export function CreateTab({
   const [creatingDir, setCreatingDir] = useState(false);
   const [probingFromChecklist, setProbingFromChecklist] = useState(false);
   const [dismissingOnboarding, setDismissingOnboarding] = useState(false);
+  const [colabDrawerTrigger, setColabDrawerTrigger] = useState(0);
+  const [colabLiveEndpoint, setColabLiveEndpoint] = useState<string | undefined>(undefined);
+  const [preflightState, setPreflightState] = useState<PreflightViewState>({ running: false, result: null, error: '', syncWarning: '' });
+  const hasAdvancedValues = Boolean((draft.seed ?? '').trim() || (draft.negativePrompt ?? '').trim());
+  const [advancedOpen, setAdvancedOpen] = useState(hasAdvancedValues);
+  const prevHasAdvanced = useRef(hasAdvancedValues);
   const showOnboarding = shouldShowOnboardingCard(registry);
-  const hasColabPreset = registry.backends.some(({ id, enabled }) => id === 'colab_tunnel' && enabled);
+  const colabDirectBackend = registry.backends.find(({ type, enabled }) => type === 'colab_direct' && enabled);
+  const colabTunnelBackend = registry.backends.find(({ id, enabled }) => id === 'colab_tunnel' && enabled);
+  const colabTarget = colabDirectBackend ? 'colab_direct' : colabTunnelBackend ? 'colab_tunnel' : null;
+  const colabTargetId = colabDirectBackend?.id ?? colabTunnelBackend?.id ?? null;
   const hasLocalCharacterDir = Boolean(registry.settings.local_loras_dir.trim());
   const showCharacterPicker = hasLocalCharacterDir || draft.characters.length > 0 || charactersExpanded;
-  const fetchCharacters = useCallback((page: number, signal: AbortSignal) =>
-    call('studio_list_characters', { page, pageSize: 36, backendId }, { signal }), [call, backendId, registry.settings.local_loras_dir]);
+  const backendEndpointKey = backend?.type === 'http_comfy'
+    ? backend.base_url
+    : backend?.type === 'colab_direct'
+      ? `${backend.accelerator}:${backend.high_mem}:${backend.launch_profile}:${backend.model_source}:${backend.drive_models_root}:${backend.transport}:${backend.idle_shutdown_minutes}:${backend.proxy_url ?? ''}:${colabLiveEndpoint ?? ''}`
+      : '';
+  const characterEndpointRef = useRef<string>(backendEndpointKey);
+  const fetchCharacters = useCallback(async (page: number, signal: AbortSignal) => {
+    const requestedEndpoint = backendEndpointKey;
+    const result = await call('studio_list_characters', { page, pageSize: 36, backendId }, { signal });
+    if (!signal.aborted) characterEndpointRef.current = requestedEndpoint;
+    return result;
+  }, [call, backendId, backendEndpointKey, registry.settings.local_loras_dir]);
   const characters = usePages<CharacterEntry, CharacterPage>(fetchCharacters);
   const engine = registry.engines.find(({ id }) => id === draft.engineId);
   const workflows = registry.workflows.filter(({ engine_id }) => engine_id === engine?.id);
+  const activeWorkflow = workflows.find(({ id }) => id === draft.workflowId);
   const resolutions = engine?.aspect_resolutions ?? {};
-  const aspect = resolveAspect(draft.aspect, workflows.find(({ id }) => id === draft.workflowId), resolutions);
+  const aspect = resolveAspect(draft.aspect, activeWorkflow, resolutions);
+  const seedValidation = parseOrderSeed(draft.seed);
+  const isCfgOneWorkflow = engine?.family === 'krea2'
+    || (activeWorkflow?.mode === 'template' && (activeWorkflow.sampling?.cfg ?? activeWorkflow.stage1?.cfg) === 1);
+  const charactersMatchCurrentEndpoint = characters.page?.backendId === backendId && characterEndpointRef.current === backendEndpointKey;
+  const syncedInventoryPaths = useMemo(
+    () => new Set(inventory.character_loras.map((path) => path.replaceAll('\\', '/'))),
+    [inventory.character_loras],
+  );
   const order = buildOrder({ ...draft, aspect }, registry, inventoryStale ? null : inventory.character_loras,
-    characters.page?.backendId === backendId ? characters.items : []);
+    charactersMatchCurrentEndpoint ? characters.items : []);
+  const callRef = useRef(call);
+  callRef.current = call;
+  const retryBootstrapRef = useRef(retryBootstrap);
+  retryBootstrapRef.current = retryBootstrap;
+  const refreshCharactersRef = useRef(characters.refresh);
+  refreshCharactersRef.current = characters.refresh;
+  const preflightCoordinator = useMemo(() => createPreflightCoordinator({
+    call: (...args) => callRef.current(...args),
+    retryBootstrap: (options) => retryBootstrapRef.current(options),
+    refreshCharacters: () => refreshCharactersRef.current(),
+    onChange: setPreflightState,
+  }), []);
+  const selectedCharKey = draft.characters.map(({ lora_rel }) => lora_rel).join('|');
+  const preflight = preflightState.result;
+  const preflightError = preflightState.error;
+  const preflightSyncWarning = preflightState.syncWarning;
+  const preflighting = preflightState.running;
   const tags = [...new Set(registry.styles.flatMap((style) => style.tags))];
   const visibleStyles = registry.styles.filter((style) =>
     (!tag || style.tags.includes(tag)) && [style.name, ...style.tags].some((value) => includes(value, styleSearch)));
@@ -106,6 +157,26 @@ export function CreateTab({
   const update = (patch: Partial<OrderDraft>) => setDraft((current) => ({ ...current, ...patch }));
 
   useEffect(() => { setMessageUnsupported(false); }, [host]);
+  useEffect(() => {
+    setAdvancedOpen((open) => resolveAdvancedOpen(open, prevHasAdvanced.current, hasAdvancedValues));
+    prevHasAdvanced.current = hasAdvancedValues;
+  }, [hasAdvancedValues]);
+  useEffect(() => {
+    setColabLiveEndpoint(undefined);
+  }, [backendId]);
+  useEffect(() => {
+    preflightCoordinator.invalidate();
+  }, [preflightCoordinator, backendId, backendEndpointKey, draft.workflowId, draft.styleId, selectedCharKey]);
+  useEffect(() => () => preflightCoordinator.dispose(), [preflightCoordinator]);
+
+  async function handlePreflight(targetBackendId: string) {
+    await preflightCoordinator.run({
+      backendId: targetBackendId,
+      workflowId: draft.workflowId || undefined,
+      styleId: draft.styleId,
+      characters: draft.characters.map(({ lora_rel }) => lora_rel),
+    });
+  }
 
   async function submit(attach: boolean) {
     if (!order || !canSubmit) return;
@@ -173,10 +244,10 @@ export function CreateTab({
 
   return <>
     {showOnboarding && <OnboardingCard
-      hasColabPreset={hasColabPreset}
+      colabTarget={colabTarget}
       busy={backendChanging || dismissingOnboarding}
       onTryExample={tryExampleOrder}
-      onSwitchColab={() => void saveSettings({ active_backend_id: 'colab_tunnel' })}
+      onSwitchColab={() => { if (colabTargetId) void saveSettings({ active_backend_id: colabTargetId }); }}
       onOpenManage={(section) => openManage?.(section)}
       onOpenGuide={() => openGuide?.()}
       onDismiss={() => void handleDismissOnboarding()}
@@ -222,11 +293,38 @@ export function CreateTab({
     </div>
     {backend?.type === 'colab_direct' ? <ColabControls key={backend.id} backend={backend} call={call}
       openExternalLink={openLaunchPage} copy={copy} saveBackend={saveBackend}
+      drawerTrigger={colabDrawerTrigger} onDrawerTriggerHandled={() => setColabDrawerTrigger(0)}
+      onRuntimeChange={setColabLiveEndpoint}
+      preflightBackend={handlePreflight} preflighting={preflighting}
       backendChanging={backendChanging} retryBootstrap={retryBootstrap} /> : backend && <BackendControls key={backend.id} backend={backend}
       snapshot={snapshot} global={global}
       backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
-      probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
+      probeBackend={probeBackend} preflightBackend={handlePreflight} preflighting={preflighting}
+      saveHttpBackend={(updated) => saveBackend(updated, '已更新服务地址。')}
+      openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
       onOpenGuide={openGuide} />}
+    {preflightError && <div className="notice error preflight-strip" role="alert">
+      <span><TriangleAlert size={15} aria-hidden="true" />模型预检失败：{preflightError}</span>
+      <button type="button" className="button icon-button text-button" aria-label="关闭预检提示" onClick={() => preflightCoordinator.clearError()}><X size={15} /></button>
+    </div>}
+    {preflight && <div className={`notice preflight-strip${preflight.ready && !preflightSyncWarning ? ' preflight-ok' : ' warning'}`} role="status">
+      <div className="preflight-body">
+        <strong className="preflight-title">
+          {preflight.ready && !preflightSyncWarning ? <CheckCircle2 size={15} aria-hidden="true" /> : <TriangleAlert size={15} aria-hidden="true" />}
+          {preflight.summary}
+        </strong>
+        {preflight.missing_nodes.length > 0 && <small>缺少节点：{preflight.missing_nodes.join('、')}</small>}
+        {preflight.missing_models.length > 0 && <small>缺少底模/核心权重：{preflight.missing_models.join('、')}</small>}
+        {preflight.missing_loras.length > 0 && <small>缺少 LoRA：{preflight.missing_loras.join('、')}</small>}
+        {preflight.indeterminate_checks.length > 0 && <small>未能完成核验：{preflight.indeterminate_checks.join('；')}</small>}
+        {preflightSyncWarning && <small>{preflightSyncWarning}</small>}
+        {preflight.missing_models.length > 0 && preflight.available_checkpoints_sample.length > 0 && <small>
+          检测到可用 Checkpoint 示例：{preflight.available_checkpoints_sample.join('、')}
+        </small>}
+        {preflight.inventory_truncated && <small>远端模型清单超出容量限制，已优先同步当前工作流与已选角色相关依赖。</small>}
+      </div>
+      <button type="button" className="button icon-button text-button" aria-label="关闭预检结果" onClick={() => preflightCoordinator.clearResult()}><X size={15} /></button>
+    </div>}
     {backend && readinessItems.length > 0 && !readinessDismissed && <BackendReadinessCard
       backend={backend}
       items={readinessItems}
@@ -236,6 +334,7 @@ export function CreateTab({
       onOpenManage={(section) => openManage?.(section)}
       onSelectKrea2Workflow={selectKrea2StarterWorkflow}
       onProbe={() => void handleChecklistProbe()}
+      onOpenColabDrawer={backend.type === 'colab_direct' ? () => setColabDrawerTrigger((value) => value + 1) : undefined}
       onDismiss={() => onDismissReadiness?.(backend.id)}
     />}
     {inventoryStale && <div className="notice warning" role="status">
@@ -323,9 +422,9 @@ export function CreateTab({
                   <Thumb queue={queue} path={character.preview_path} />
                   <span className="card-copy"><strong>{character.name}</strong>
                     <small className="trigger-preview">{character.trigger_summary || character.category}</small>
-                    <span className={`badge ${!inventoryStale && character.synced ? 'success' : ''}`}>
-                      {inventoryStale || characters.page?.backendId !== backendId ? '待刷新'
-                        : character.synced ? <><Check size={11} aria-hidden="true" />已同步</> : '仅本地'}</span></span>
+                    <span className={`badge ${!inventoryStale && charactersMatchCurrentEndpoint && syncedInventoryPaths.size > 0 && (character.synced || inventoryHasCharacter(syncedInventoryPaths, character.lora_rel)) ? 'success' : ''}`}>
+                      {inventoryStale || !charactersMatchCurrentEndpoint ? '待刷新'
+                        : syncedInventoryPaths.size > 0 && (character.synced || inventoryHasCharacter(syncedInventoryPaths, character.lora_rel)) ? <><Check size={11} aria-hidden="true" />已同步</> : '仅本地'}</span></span>
                 </button>;
               })}
             </div>}
@@ -359,11 +458,35 @@ export function CreateTab({
           onChange={(event) => update({ idea: event.target.value })} /></Field>
         <label className="check"><input type="checkbox" checked={draft.preGenAsk}
           onChange={(event) => update({ preGenAsk: event.target.checked })} />生成前先追问 2–3 个细节</label>
+        <div className="advanced-params">
+          <button type="button" className="button text-button advanced-toggle" aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((open) => !open)}>
+            {advancedOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            高级参数（Seed / 负向提示词）
+            {hasAdvancedValues && <span className="badge success">已设置</span>}
+          </button>
+          {advancedOpen && <div className="advanced-body fields">
+            <Field label="固定 Seed（留空每次随机）">
+              <div className="seed-row">
+                <input type="text" inputMode="numeric" placeholder="留空表示随机" value={draft.seed ?? ''}
+                  onChange={(event) => update({ seed: event.target.value })} />
+                <button type="button" className="button" disabled={!(draft.seed ?? '').trim()}
+                  onClick={() => update({ seed: '' })}><RotateCcw size={13} aria-hidden="true" />恢复随机</button>
+              </div>
+              {!seedValidation.ok && <small className="inline-url-error" role="alert">{seedValidation.error}</small>}
+            </Field>
+            <Field label="负向提示词（可选）">
+              <textarea rows={2} maxLength={2000} placeholder="不希望出现的元素（如 blurry, watermark, extra fingers）"
+                value={draft.negativePrompt ?? ''} onChange={(event) => update({ negativePrompt: event.target.value })} />
+              {isCfgOneWorkflow && <small className="muted">当前为 CFG=1 工作流，负向提示词通常不生效，建议直接在灵感中正向描述想要的元素。</small>}
+            </Field>
+          </div>}
+        </div>
       </section>
     </div>
     <div className="action-bar">
       <div className="action-info">
-        <p>{order?.summary ?? (inventoryStale ? '刷新后可继续下单。' : '请选择有效的引擎和工作流。')}</p>
+        <p>{order?.summary ?? (!seedValidation.ok ? seedValidation.error : inventoryStale ? '刷新后可继续下单。' : '请选择有效的引擎和工作流。')}</p>
         {manual && <small>提示词与配方模式：发送后 Agent 将输出可复制的英文提示词与参数，不会调用显卡生图。</small>}
         {!global && canMessage && <label className="check small">
           <input type="checkbox" checked={preferNew} onChange={(event) => setPreferNew(event.target.checked)} />{manual ? '在新对话中输出配方' : '在新对话中生图'}</label>}

@@ -1,6 +1,7 @@
 import type { inspectComfyApi } from '../../../server/src/comfy.js';
 import type { ColabStartOptions, ColabStateSnapshot, DriveMode, DirectBackend } from '../../../server/src/colab/manager.js';
 export type { ColabActionableError, ColabAssignProgress, ColabPhase, ColabStartOptions, ColabStateSnapshot, DriveMode, DirectBackend } from '../../../server/src/colab/manager.js';
+import type { PreflightResult } from '../../../server/src/preflight.js';
 import type { HttpProbeResult } from '../../../server/src/probe.js';
 import type { CharacterEntry, getGalleryMeta, scanGallery } from '../../../server/src/scanners.js';
 import type {
@@ -12,7 +13,7 @@ import type { listPresetPacks, mergePresetPack } from '../../../server/src/prese
 export type PresetPack = ReturnType<typeof listPresetPacks>[number];
 
 export type { Backend, BackendStatusEntry, Engine, Settings, Style, Workflow, NodeMapping } from '../../../server/src/schema.js';
-export type { CharacterEntry, ThumbnailBatchResult, ThumbnailResult };
+export type { CharacterEntry, PreflightResult, ThumbnailBatchResult, ThumbnailResult };
 export type TemplateWorkflow = Extract<Workflow, { mode: 'template' }>;
 export type ComfyWorkflow = Extract<Workflow, { mode: 'comfy_api' }>;
 export type WorkflowSummary = TemplateWorkflow | (Omit<ComfyWorkflow, 'raw_api_json'> & Pick<Partial<ComfyWorkflow>, 'raw_api_json'>);
@@ -86,6 +87,7 @@ export interface StudioTools {
   open_studio: [{ backendId?: string }, { schema_version: 1; active_backend: Backend; counts: Counts; health: StudioHealth }];
   studio_bootstrap: [Empty, StudioBootstrap];
   studio_probe_backend: [{ backendId?: string }, ProbeResponse];
+  studio_preflight_backend: [{ backendId?: string; workflowId?: string; styleId?: string | null; characters?: string[] }, PreflightResult];
   studio_list_characters: [{ backendId?: string; page?: number; pageSize?: number }, CharacterPage];
   studio_get_thumbnail: [{ paths: string[]; maxWidth?: number }, ThumbnailBatchResult];
   studio_list_gallery: [{ page?: number; pageSize?: number; query?: string; character?: string; preset?: string }, GalleryPage];

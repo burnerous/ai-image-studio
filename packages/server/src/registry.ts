@@ -190,17 +190,24 @@ export class StudioStore {
       const previousBackends = new Map(registry.backends.map((backend) => [backend.id, { ...backend }]));
       change(registry, remoteInventory, backendStatuses);
       const updated = registrySchema.parse(registry);
-      const staleIds = updated.backends.filter((backend) => {
+      const changedIds = updated.backends.filter((backend) => {
         const previous = previousBackends.get(backend.id);
-        return previous && Object.hasOwn(backendStatuses, backend.id) && !sameBackendEndpoint(previous, backend);
+        return previous && !sameBackendEndpoint(previous, backend);
       }).map(({ id }) => id);
+      const staleStatusIds = changedIds.filter((id) => Object.hasOwn(backendStatuses, id));
+      const staleInventoryIds = changedIds.filter((id) => Object.hasOwn(remoteInventory, id));
       const related: RelatedWrite[] = [];
       const statuses = { ...backendStatuses };
-      if (staleIds.length) {
-        for (const id of staleIds) delete statuses[id];
+      if (staleStatusIds.length) {
+        for (const id of staleStatusIds) delete statuses[id];
         related.push({ path: this.statusPath, previous: backendStatuses, next: statuses });
       }
-      validate?.(updated, remoteInventory, statuses);
+      const inventory = { ...remoteInventory };
+      if (staleInventoryIds.length) {
+        for (const id of staleInventoryIds) delete inventory[id];
+        related.push({ path: this.inventoryPath, previous: remoteInventory, next: inventory });
+      }
+      validate?.(updated, inventory, statuses);
       await this.writeRegistry(updated, related);
       return updated;
     });

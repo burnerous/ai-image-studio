@@ -1,6 +1,6 @@
 import { objectOf } from './client';
 import type { CharacterEntry, GalleryDetail, Lora, StudioRegistry, Style } from './contracts';
-import { CHARACTER_STRENGTH, defaultAspect, initialOrder, isStyleCompatible, resolveAspect } from './order';
+import { CHARACTER_STRENGTH, defaultAspect, initialOrder, isStyleCompatible, parseOrderSeed, resolveAspect } from './order';
 import type { OrderDraft } from './order';
 
 export type RestoredStyleStatus = 'restored' | 'none' | 'missing' | 'incompatible' | 'workflow_missing';
@@ -93,6 +93,21 @@ function splitCharacterNames(value: unknown) {
   return textField(value).split(/\s*(?:[,，、+;；]| & )\s*/).filter(Boolean);
 }
 
+function extractSafeSeed(value: unknown): { seed: string; unsafe: boolean } {
+  if (value === undefined || value === null || value === '') return { seed: '', unsafe: false };
+  if (typeof value === 'number') {
+    if (Number.isSafeInteger(value) && value >= 0) return { seed: String(value), unsafe: false };
+    return { seed: '', unsafe: true };
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return { seed: '', unsafe: false };
+    const parsed = parseOrderSeed(trimmed);
+    return parsed.ok && parsed.value !== null ? { seed: String(parsed.value), unsafe: false } : { seed: '', unsafe: true };
+  }
+  return { seed: '', unsafe: true };
+}
+
 export function galleryToOrder(image: GalleryDetail, registry: StudioRegistry, library: CharacterEntry[]) {
   const meta = image.meta;
   const binding = bindings(meta, registry);
@@ -127,21 +142,30 @@ export function galleryToOrder(image: GalleryDetail, registry: StudioRegistry, l
     }
   }
 
+  const { seed, unsafe: seedUnsafe } = extractSafeSeed(meta?.seed);
+  const negativePrompt = textField(meta?.negative_prompt ?? meta?.neg_prompt);
   const draft: OrderDraft = {
     ...initialOrder(registry), engineId: binding.engineId, workflowId: binding.workflowId, styleId: binding.styleId, aspect: binding.orderAspect,
     characters: [...selected.values()].slice(0, 2),
     idea: textField(meta?.intent_zh) || textField(meta?.full_prompt),
+    seed,
+    negativePrompt,
   };
   return {
     draft, workflowMissing: binding.workflowMissing,
     styleMissing: binding.styleMissing,
     styleStatus: binding.styleStatus,
     charactersPartial: unresolved || selected.size > 2,
+    seedRestored: Boolean(seed),
+    seedUnsafe,
   };
 }
 
 export function reuseNotice(
-  recipe: Pick<ReturnType<typeof galleryToOrder>, 'workflowMissing' | 'styleStatus' | 'charactersPartial'>,
+  recipe: Pick<ReturnType<typeof galleryToOrder>, 'workflowMissing' | 'styleStatus' | 'charactersPartial'> & {
+    seedRestored?: boolean;
+    seedUnsafe?: boolean;
+  },
   scanFailed = false,
 ): { message: string; isWarning: boolean } {
   const warnings = [
@@ -154,8 +178,12 @@ export function reuseNotice(
         ? '历史画风与当前工作流不兼容，请在下单台重新选择画风。'
         : '',
     scanFailed ? '读取角色库失败，请检查角色选择。' : recipe.charactersPartial ? '部分角色未匹配，请在下单台补选。' : '',
+    recipe.seedUnsafe ? '原图 Seed 超出安全整数范围，已重置为随机。' : '',
   ].filter(Boolean);
-  return { message: warnings.join(' ') || '已载入作品配方。', isWarning: warnings.length > 0 };
+  const fallback = recipe.seedRestored
+    ? '已载入作品配方（含原图 Seed，可在高级参数中清除以恢复随机）。'
+    : '已载入作品配方。';
+  return { message: warnings.join(' ') || fallback, isWarning: warnings.length > 0 };
 }
 
 export function galleryToStyle(image: GalleryDetail, registry: StudioRegistry): Style {

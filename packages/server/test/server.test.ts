@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createStudioServer } from '../src/server.js';
+import { createStudioServer, scopeColabInventory } from '../src/server.js';
 import { probeHttpBackend } from '../src/probe.js';
 import { StudioStore } from '../src/registry.js';
 import { backendSchema } from '../src/schema.js';
@@ -18,7 +18,7 @@ const appOnly = [
   'studio_bootstrap', 'studio_list_characters', 'studio_get_thumbnail', 'studio_save_style', 'studio_delete_style',
   'studio_save_workflow', 'studio_delete_workflow', 'studio_inspect_comfy_api', 'studio_import_comfy_api',
   'studio_save_engine', 'studio_delete_engine', 'studio_save_backend', 'studio_delete_backend',
-  'studio_list_gallery', 'studio_get_gallery_meta', 'studio_update_settings', 'studio_probe_backend',
+  'studio_list_gallery', 'studio_get_gallery_meta', 'studio_update_settings', 'studio_probe_backend', 'studio_preflight_backend',
   'studio_list_preset_packs', 'studio_install_preset_pack', 'studio_ensure_output_dir',
 ];
 
@@ -1111,5 +1111,361 @@ describe('AI Image Studio over MCP', () => {
       name: 'studio_import_comfy_api',
       arguments: { id: 'frac-random-seed', name: 'FracRandomSeed', engine_id: 'universal_comfy', node_mapping: mapping, raw_api_json: fractionalRandomSeed },
     })).toMatchObject({ isError: true, structuredContent: { error: { code: 'unsafe_seed_integer' } } });
+  });
+
+  it('preflights ComfyUI object_info, syncs remote inventory within bootstrap budget, and detects missing dependencies', async () => {
+    const loraRoot = join(temp(), '角色lora', '原创');
+    await mkdir(loraRoot, { recursive: true });
+    await writeFile(join(loraRoot, '星灯旅人.safetensors'), 'weights', 'utf8');
+
+    await activateBackend({ id: 'local_proxy', name: '反代 ComfyUI', type: 'http_comfy', base_url: 'https://studio.test/comfy/' });
+    await call('studio_import_comfy_api', {
+      id: 'custom_node_wf', name: '自定义节点工作流', engine_id: 'universal_comfy',
+      node_mapping: { prompt_node_id: '2', prompt_field: 'text', save_node_id: '5' },
+      raw_api_json: JSON.stringify({
+        '1': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'SDXL/missing.safetensors' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { clip: ['1', 1], text: 'sunset' } },
+        '3': { class_type: 'LoraLoader', inputs: { model: ['1', 0], clip: ['1', 1], lora_name: 'style/missing_style.safetensors', strength_model: 1, strength_clip: 1 } },
+        '4': { class_type: 'MissingCustomNode', inputs: { model: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0], filename_prefix: 'Studio' } },
+      }),
+    });
+
+    const mockObjectInfo = (table: Record<string, unknown>) => {
+      fetchImpl.mockImplementation(async (input) => {
+        const url = new URL(String(input));
+        expect(url.pathname.startsWith('/comfy/object_info/')).toBe(true);
+        const node = decodeURIComponent(url.pathname.slice('/comfy/object_info/'.length));
+        if (!Object.hasOwn(table, node)) return new Response('{}', { status: 404 });
+        return new Response(JSON.stringify({ [node]: table[node] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+    };
+
+    mockObjectInfo({
+      CheckpointLoaderSimple: { input: { required: { ckpt_name: [['SDXL\\real_base.safetensors', 'v1-5-pruned-emaonly.safetensors']] } } },
+      UNETLoader: { input: { required: { unet_name: [['Krea-2/krea2_turbo_int8_convrot.safetensors']] } } },
+      CLIPLoader: { input: { required: { clip_name: [['Krea-2/qwen3vl_4b_fp8_scaled.safetensors']] } } },
+      VAELoader: { input: { required: { vae_name: [['Qwen/qwen_image_vae.safetensors']] } } },
+      LoraLoader: { input: { required: { lora_name: [['角色lora\\原创\\星灯旅人.safetensors', 'Krea/style_a.safetensors']] } } },
+      CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+      EmptyLatentImage: { input: { required: { width: ['INT'], height: ['INT'] } } },
+      KSampler: { input: { required: { seed: ['INT'] } } },
+      VAEDecode: { input: { required: { samples: ['LATENT'] } } },
+      SaveImage: { input: { required: { images: ['IMAGE'] } } },
+    });
+
+    const missing = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy',
+      workflowId: 'custom_node_wf',
+      characters: ['角色lora/原创/星灯旅人.safetensors'],
+    })).structuredContent;
+    expect(missing).toMatchObject({
+      backend_id: 'local_proxy',
+      ready: false,
+      partial_refresh: false,
+      inventory_truncated: false,
+      missing_nodes: ['MissingCustomNode'],
+      missing_models: ['SDXL/missing.safetensors'],
+      missing_loras: ['style/missing_style.safetensors'],
+      indeterminate_checks: [],
+      available_checkpoints_sample: ['SDXL/real_base.safetensors', 'v1-5-pruned-emaonly.safetensors'],
+    });
+    expect(missing).not.toHaveProperty('ok');
+    const characters = (await call('studio_list_characters', { backendId: 'local_proxy' })).structuredContent;
+    expect(characters.items).toEqual([expect.objectContaining({ name: '星灯旅人', synced: true })]);
+
+    // P2-02: style.override_loras (empty or replacement) overrides comfy_api literal LoRAs.
+    await call('studio_save_style', {
+      style: {
+        id: 'override_empty_style', name: '覆盖清空 LoRA', engine_id: 'universal_comfy', workflow_id: 'custom_node_wf',
+        default_aspect: '1:1', enable_trigger: false, tags: [], prompt_guide: '', override_loras: [],
+      },
+    });
+    const overrideEmpty = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy',
+      workflowId: 'custom_node_wf',
+      styleId: 'override_empty_style',
+      characters: ['角色lora/原创/星灯旅人.safetensors'],
+    })).structuredContent;
+    expect(overrideEmpty).toMatchObject({
+      ready: false,
+      missing_loras: [],
+      missing_models: ['SDXL/missing.safetensors'],
+      missing_nodes: ['MissingCustomNode'],
+    });
+
+    // P2-02: loader semantics — CLIPVisionLoader.clip_name checks CLIPVisionLoader, not CLIPLoader; IPAdapterModelLoader checks ipadapter_file.
+    await call('studio_import_comfy_api', {
+      id: 'ipa_semantics_wf', name: 'IPA 语义校验工作流', engine_id: 'universal_comfy',
+      node_mapping: { prompt_node_id: '2', prompt_field: 'text', save_node_id: '5' },
+      raw_api_json: JSON.stringify({
+        '1': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'v1-5-pruned-emaonly.safetensors' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { clip: ['1', 1], text: 'portrait' } },
+        '3': { class_type: 'CLIPVisionLoader', inputs: { clip_name: 'CLIP-ViT-H.safetensors' } },
+        '4': { class_type: 'IPAdapterModelLoader', inputs: { ipadapter_file: 'missing_ipa.safetensors' } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['2', 0], filename_prefix: 'Studio' } },
+      }),
+    });
+    mockObjectInfo({
+      CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
+      CLIPLoader: { input: { required: { clip_name: [['Krea-2/qwen3vl_4b_fp8_scaled.safetensors']] } } },
+      CLIPVisionLoader: { input: { required: { clip_name: [['CLIP-ViT-H.safetensors']] } } },
+      IPAdapterModelLoader: { input: { required: { ipadapter_file: [['installed_ipa.safetensors']] } } },
+      LoraLoader: { input: { required: { lora_name: ['COMBO', { options: ['角色lora\\原创\\星灯旅人.safetensors'] }] } } },
+      CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+      EmptyLatentImage: { input: { required: { width: ['INT'], height: ['INT'] } } },
+      KSampler: { input: { required: { seed: ['INT'] } } },
+      VAEDecode: { input: { required: { samples: ['LATENT'] } } },
+      SaveImage: { input: { required: { images: ['IMAGE'] } } },
+    });
+    const ipaCheck = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy', workflowId: 'ipa_semantics_wf',
+    })).structuredContent;
+    expect(ipaCheck).toMatchObject({
+      ready: false,
+      missing_nodes: [],
+      missing_models: ['missing_ipa.safetensors'],
+      missing_loras: [],
+    });
+
+    const ready = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy',
+      workflowId: 'starter_t2i',
+      characters: ['角色lora/原创/星灯旅人.safetensors'],
+    })).structuredContent;
+    expect(ready).toMatchObject({ ready: true, missing_nodes: [], missing_models: [], missing_loras: [], indeterminate_checks: [] });
+
+    // P1-02 & P1-R02: partial loader failure (LoraLoader 500) must not claim ready even when the workflow uses no LoRAs, and must preserve previous persisted LoRA inventory.
+    fetchImpl.mockImplementation(async (input) => {
+      const node = decodeURIComponent(new URL(String(input)).pathname.slice('/comfy/object_info/'.length));
+      if (node === 'LoraLoader') return new Response('boom', { status: 500 });
+      const table: Record<string, unknown> = {
+        CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
+        CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+        EmptyLatentImage: { input: { required: { width: ['INT'], height: ['INT'] } } },
+        KSampler: { input: { required: { seed: ['INT'] } } },
+        VAEDecode: { input: { required: { samples: ['LATENT'] } } },
+        SaveImage: { input: { required: { images: ['IMAGE'] } } },
+      };
+      if (!Object.hasOwn(table, node)) return new Response('{}', { status: 404 });
+      return new Response(JSON.stringify({ [node]: table[node] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const partialNoChar = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy',
+      workflowId: 'starter_t2i',
+    })).structuredContent;
+    expect(partialNoChar).toMatchObject({
+      ready: false,
+      partial_refresh: true,
+      indeterminate_checks: [expect.stringContaining('LoraLoader')],
+    });
+    expect((await call('studio_list_characters', { backendId: 'local_proxy' })).structuredContent.items)
+      .toEqual([expect.objectContaining({ name: '星灯旅人', synced: true })]);
+
+    // P1-R01: malformed choice entries ([[null, 123, {}]]) and null node payload ({"UNETLoader": null}) must be treated as invalid_schema/error and preserve prior inventory.
+    fetchImpl.mockImplementation(async (input) => {
+      const node = decodeURIComponent(new URL(String(input)).pathname.slice('/comfy/object_info/'.length));
+      if (node === 'LoraLoader') {
+        return new Response(JSON.stringify({ LoraLoader: { input: { required: { lora_name: [[null, 123, {}]] } } } }), { status: 200 });
+      }
+      if (node === 'UNETLoader') return new Response(JSON.stringify({ UNETLoader: null }), { status: 200 });
+      const table: Record<string, unknown> = {
+        CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
+        CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+        EmptyLatentImage: { input: { required: { width: ['INT'], height: ['INT'] } } },
+        KSampler: { input: { required: { seed: ['INT'] } } },
+        VAEDecode: { input: { required: { samples: ['LATENT'] } } },
+        SaveImage: { input: { required: { images: ['IMAGE'] } } },
+      };
+      if (!Object.hasOwn(table, node)) return new Response('{}', { status: 404 });
+      return new Response(JSON.stringify({ [node]: table[node] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const malformed = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy', workflowId: 'starter_t2i',
+    })).structuredContent;
+    expect(malformed).toMatchObject({
+      ready: false,
+      partial_refresh: true,
+      indeterminate_checks: expect.arrayContaining([expect.stringContaining('LoraLoader'), expect.stringContaining('UNETLoader')]),
+    });
+    expect((await call('studio_list_characters', { backendId: 'local_proxy' })).structuredContent.items)
+      .toEqual([expect.objectContaining({ name: '星灯旅人', synced: true })]);
+
+    // P2-R02: LoraLoaderModelOnly uses its own choices; starter style with override_loras: [] applies across workflows.
+    await call('studio_import_comfy_api', {
+      id: 'model_only_lora_wf', name: 'ModelOnly LoRA 图', engine_id: 'universal_comfy',
+      node_mapping: { prompt_node_id: '2', prompt_field: 'text', save_node_id: '4' },
+      raw_api_json: JSON.stringify({
+        '1': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'v1-5-pruned-emaonly.safetensors' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { clip: ['1', 1], text: 'portrait' } },
+        '3': { class_type: 'LoraLoaderModelOnly', inputs: { model: ['1', 0], lora_name: 'only_model_lora.safetensors', strength_model: 1 } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['2', 0], filename_prefix: 'Studio' } },
+      }),
+    });
+    await call('studio_save_style', {
+      style: {
+        id: 'style_french_watercolor', name: '法式水彩与钢笔淡彩', engine_id: 'universal_comfy', workflow_id: 'starter_t2i',
+        default_aspect: '3:2', enable_trigger: false, tags: ['水彩'], prompt_guide: '', override_loras: [],
+      },
+      overwrite: true,
+    });
+    mockObjectInfo({
+      CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
+      LoraLoader: { input: { required: { lora_name: [['unrelated.safetensors']] } } },
+      LoraLoaderModelOnly: { input: { required: { lora_name: [['only_model_lora.safetensors']] } } },
+      CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+      SaveImage: { input: { required: { images: ['IMAGE'] } } },
+    });
+    expect((await call('studio_preflight_backend', {
+      backendId: 'local_proxy', workflowId: 'model_only_lora_wf',
+    })).structuredContent).toMatchObject({ ready: true, missing_loras: [] });
+    mockObjectInfo({
+      CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
+      LoraLoader: { input: { required: { lora_name: [['unrelated.safetensors']] } } },
+      LoraLoaderModelOnly: { input: { required: { lora_name: [['other.safetensors']] } } },
+      CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+      SaveImage: { input: { required: { images: ['IMAGE'] } } },
+    });
+    expect((await call('studio_preflight_backend', {
+      backendId: 'local_proxy', workflowId: 'model_only_lora_wf', styleId: 'style_french_watercolor',
+    })).structuredContent).toMatchObject({ ready: true, missing_loras: [] });
+
+    // P2-01: template workflow missing required nodes + >24 custom nodes + explicit unknown workflowId.
+    await call('studio_install_preset_pack', { packId: 'krea2_advanced' });
+    mockObjectInfo({
+      UNETLoader: { input: { required: { unet_name: [['Krea-2/krea2_turbo_int8_convrot.safetensors']] } } },
+      CLIPLoader: { input: { required: { clip_name: [['Krea-2/qwen3vl_4b_fp8_scaled.safetensors']] } } },
+      VAELoader: { input: { required: { vae_name: [['Qwen/qwen_image_vae.safetensors']] } } },
+      LoraLoader: { input: { required: { lora_name: [[]] } } },
+      CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+      EmptyLatentImage: { input: { required: { width: ['INT'] } } },
+      KSampler: { input: { required: { seed: ['INT'] } } },
+      VAEDecodeTiled: { input: { required: { samples: ['LATENT'] } } },
+      SaveImage: { input: { required: { images: ['IMAGE'] } } },
+    });
+    const templateMissingNodes = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy', workflowId: 'krea2_raw',
+    })).structuredContent;
+    expect(templateMissingNodes).toMatchObject({
+      ready: false,
+      missing_nodes: expect.arrayContaining(['ConditioningZeroOut', 'LatentUpscaleBy', 'KSamplerAdvanced']),
+    });
+
+    const largeGraph: Record<string, { class_type: string; inputs: Record<string, unknown> }> = {
+      '1': { class_type: 'CLIPTextEncode', inputs: { text: 'hello' } },
+      '2': { class_type: 'SaveImage', inputs: { images: ['1', 0], filename_prefix: 'Studio' } },
+    };
+    for (let i = 1; i <= 25; i++) largeGraph[String(i + 10)] = { class_type: `ExtraCustomNode${i}`, inputs: {} };
+    await call('studio_import_comfy_api', {
+      id: 'huge_nodes_wf', name: '25 节点图', engine_id: 'universal_comfy',
+      node_mapping: { prompt_node_id: '1', prompt_field: 'text', save_node_id: '2' },
+      raw_api_json: JSON.stringify(largeGraph),
+    });
+    const extraTable: Record<string, unknown> = {
+      CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
+      LoraLoader: { input: { required: { lora_name: [[]] } } },
+      CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+      SaveImage: { input: { required: { images: ['IMAGE'] } } },
+    };
+    for (let i = 1; i <= 24; i++) extraTable[`ExtraCustomNode${i}`] = { input: { required: {} } };
+    mockObjectInfo(extraTable);
+    const overCap = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy', workflowId: 'huge_nodes_wf',
+    })).structuredContent;
+    expect(overCap).toMatchObject({
+      ready: false,
+      indeterminate_checks: [expect.stringContaining('ExtraCustomNode25')],
+    });
+    expect(await client.callTool({ name: 'studio_preflight_backend', arguments: { backendId: 'local_proxy', workflowId: 'missing_wf' } }))
+      .toMatchObject({ isError: true, structuredContent: { error: { code: 'unknown_workflow' } } });
+
+    // P2-04 & P2-R03: tiered budget retains unprefixed selected character even when local scan is unavailable and thousands of LoRAs precede it.
+    await call('studio_update_settings', { settings: { local_loras_dir: '' } });
+    const hugeLoras = [
+      ...Array.from({ length: 3500 }, (_, i) => `packs/bulk_style_lora_entry_${String(i).padStart(4, '0')}.safetensors`),
+      'Original/UnprefixedHero.safetensors',
+    ];
+    mockObjectInfo({
+      CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
+      LoraLoader: { input: { required: { lora_name: [hugeLoras] } } },
+      CLIPTextEncode: { input: { required: { text: ['STRING'] } } },
+      EmptyLatentImage: { input: { required: { width: ['INT'], height: ['INT'] } } },
+      KSampler: { input: { required: { seed: ['INT'] } } },
+      VAEDecode: { input: { required: { samples: ['LATENT'] } } },
+      SaveImage: { input: { required: { images: ['IMAGE'] } } },
+    });
+    const truncated = (await call('studio_preflight_backend', {
+      backendId: 'local_proxy', workflowId: 'starter_t2i', characters: ['Original/UnprefixedHero.safetensors'],
+    })).structuredContent;
+    expect(truncated).toMatchObject({ ready: true, inventory_truncated: true });
+    expect((await call('studio_bootstrap')).structuredContent).toMatchObject({
+      inventory: { character_loras: expect.arrayContaining(['Original/UnprefixedHero.safetensors']) },
+    });
+    await call('studio_update_settings', { settings: { local_loras_dir: temp() } });
+    await writeFile(join(loraRoot, '尾号选中角色.safetensors'), 'weights', 'utf8');
+
+    // P2-03: changing the HTTP endpoint invalidates stale remote inventory immediately.
+    await call('studio_save_backend', {
+      backend: { id: 'local_proxy', name: '反代 ComfyUI', type: 'http_comfy', enabled: true, base_url: 'https://studio.test/comfy-v2/' },
+    });
+    expect((await call('studio_bootstrap')).structuredContent).toMatchObject({
+      inventory: { core_models: [], style_loras: [], character_loras: [] },
+    });
+    expect((await call('studio_list_characters', { backendId: 'local_proxy' })).structuredContent.items)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ name: '尾号选中角色', synced: false })]));
+
+    // P2-03: endpoint change in flight rejects committing stale preflight inventory.
+    let switchedDuringFetch = false;
+    fetchImpl.mockImplementation(async (input) => {
+      if (!switchedDuringFetch) {
+        switchedDuringFetch = true;
+        await call('studio_save_backend', {
+          backend: { id: 'local_proxy', name: '反代 ComfyUI', type: 'http_comfy', enabled: true, base_url: 'https://studio.test/comfy-v3/' },
+        });
+      }
+      const node = decodeURIComponent(new URL(String(input)).pathname.split('/object_info/')[1]);
+      return new Response(JSON.stringify({ [node]: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } } }), { status: 200 });
+    });
+    expect(await client.callTool({ name: 'studio_preflight_backend', arguments: { backendId: 'local_proxy' } }))
+      .toMatchObject({ isError: true, structuredContent: { error: { code: 'backend_changed' } } });
+
+    await call('studio_update_settings', { settings: { active_backend_id: 'colab_tunnel' } });
+    expect(await client.callTool({ name: 'studio_preflight_backend', arguments: { backendId: 'colab_tunnel' } }))
+      .toMatchObject({ isError: true, structuredContent: { error: { code: 'placeholder_url' } } });
+
+    await call('studio_update_settings', { settings: { active_backend_id: 'colab_direct' } });
+    expect(await client.callTool({ name: 'studio_preflight_backend', arguments: { backendId: 'colab_direct' } }))
+      .toMatchObject({ isError: true, structuredContent: { error: { code: 'colab_not_ready' } } });
+
+    // P1-R04: colab_direct inventory is instance-local and scoped to the live runtime endpoint; shared-store or older-runtime entries are never inherited.
+    const persistedStore = new StudioStore(temp());
+    await persistedStore.updateInventory((draft) => {
+      draft.colab_direct = {
+        core_models: ['Krea-2/krea2_turbo_int8_convrot.safetensors'],
+        style_loras: [],
+        character_loras: ['角色lora/原创/星灯旅人.safetensors'],
+      };
+    });
+    expect((await call('studio_bootstrap')).structuredContent).toMatchObject({
+      inventory: { core_models: [], style_loras: [], character_loras: [] },
+    });
+    expect((await call('studio_list_characters', { backendId: 'colab_direct' })).structuredContent.items)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ name: '星灯旅人', synced: false })]));
+
+    const { registry: scopedRegistry, remoteInventory: sharedDiskInv } = await persistedStore.initialize();
+    const localInvA = {
+      core_models: ['Krea-2/krea2_turbo_int8_convrot.safetensors'],
+      style_loras: [],
+      character_loras: ['角色lora/原创/当前运行时角色.safetensors'],
+    };
+    const boundA = new Map([['colab_direct', { endpoint: 'http://127.0.0.1:41001', inventory: localInvA }]]);
+    // Same live endpoint returns this instance's inventory (ignoring stale shared disk entry).
+    expect(scopeColabInventory(scopedRegistry.backends, { colab_direct: 'http://127.0.0.1:41001' }, boundA, sharedDiskInv))
+      .toHaveProperty('colab_direct.character_loras', ['角色lora/原创/当前运行时角色.safetensors']);
+    // Replaced runtime endpoint or stopped runtime drops Colab inventory completely.
+    expect(scopeColabInventory(scopedRegistry.backends, { colab_direct: 'http://127.0.0.1:41002' }, boundA, sharedDiskInv))
+      .not.toHaveProperty('colab_direct');
+    expect(scopeColabInventory(scopedRegistry.backends, {}, boundA, sharedDiskInv))
+      .not.toHaveProperty('colab_direct');
   });
 });

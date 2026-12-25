@@ -16,7 +16,7 @@ description: 打开 AI Image Studio 工作台，处理 studio_order_v1 下单、
 ## 订单与提示词
 
 1. 收到 `studio_order_v1` 或用户直接指定画风时，先调用 `get_studio_config`，核对后端、引擎、工作流和画风。若工作流 ID 在 `omitted_workflow_ids` 中，调用 `studio_get_workflow` 传入该 ID 取回完整记录。遇到 `inline_image` 时，请用户改用文件引用后重新导入，不猜测节点映射。
-2. 仅当 `pre_gen_ask` 为真时，询问 2–3 个简短的造型、光影或构图问题。结合用户要求、`style.prompt_guide`、角色触发词和工作流，按主体 → 镜头 → 光线 → 背景 → 色调 → 风格写英文；多角色按左右位置分别描述发色、瞳色、服装和动作。未要求时不加字、签名或水印。逆光可用柔和面部补光；海报标题尽量用明确的短词。
+2. 仅当 `pre_gen_ask` 为真时，询问 2–3 个简短的造型、光影或构图问题。若 `studio_order_v1` 显式提供 `seed`（含 `0` 的安全整数），固定使用该种子；未提供 `seed` 时每次生成使用新的随机种子（不沿用导入示例图中的静态种子）。若提供 `negative_prompt`，写入可编辑负向文本节点或在 `manual` 配方中如实输出；若工作流采用 `ConditioningZeroOut` / `cfg=1` 无可编辑负向文本槽，向用户明确说明该负向词未生效并在归档元数据中保留原始文本。结合用户要求、`style.prompt_guide`、角色触发词和工作流，按主体 → 镜头 → 光线 → 背景 → 色调 → 风格写英文；多角色按左右位置分别描述发色、瞳色、服装和动作。未要求时不加字、签名或水印。逆光可用柔和面部补光；海报标题尽量用明确的短词。
 3. `workers/k2_prompt_cli.py` 是可选词库工具，仅当 `settings.k2_plugin_dir` 非空且目录存在时才调用，传入 `--plugin-dir`。未配置或工具不可用时直接按画风指南润色。
 4. **manual（默认）**：只交付可复制的英文正向/负向提示词、画幅尺寸、种子、采样和 LoRA 配方；不探活、不提交图片任务、不创建虚假图片条目。第三方权重只列需求。交付后用 1 句话简短提示用户：可将提示词直接复制到即梦、Midjourney、网页 ComfyUI 等外部生图工具使用；若想在本工作台直接出图，可在面板顶部切换本地 ComfyUI 或 Google Colab 后端。
 
@@ -32,11 +32,11 @@ description: 打开 AI Image Studio 工作台，处理 studio_order_v1 下单、
 ## HTTP 提交流程
 
 1. 对 Krea-2，先用「Krea 2 Turbo 标准 API（无 LoRA）」快速验证底模。模板 `raw` 指零风格 LoRA 档，不是另一个 RAW 权重；仍使用该包的 Turbo 引擎。白垩光与先锋海报按模板的 `enable_trigger` 添加触发词，极光旧梦优先描述暖金逆光、柔光晕与胶片颗粒。
-2. 提交前用各节点的 `/object_info/<节点名>` 核实服务端允许的文件名：`UNETLoader.unet_name`、`CLIPLoader.clip_name`、`VAELoader.vae_name`、`CheckpointLoaderSimple.ckpt_name` 和 `LoraLoader.lora_name`。比较时统一斜杠，但匹配后必须将返回的原始文件名（包含 Windows 反斜杠等确切分隔符）写入 API 图，再提交 `POST /prompt`；不要提交比较用的规范化字符串，也不要用同名文件盲替。
+2. 提交前用各节点的 `/object_info/<节点名>` 核实服务端允许的文件名：`UNETLoader.unet_name`、`CLIPLoader.clip_name`、`VAELoader.vae_name`、`CheckpointLoaderSimple.ckpt_name` 和 `LoraLoader.lora_name`（面板「模型预检」已同步的清单会保存在 `remote_inventory` 中，但实际写入 API 图时仍须以服务端返回的原始分隔符为准）。比较时统一斜杠，但匹配后必须将返回的原始文件名（包含 Windows 反斜杠等确切分隔符）写入 API 图，再提交 `POST /prompt`；不要提交比较用的规范化字符串，也不要用同名文件盲替。
 3. 解析实际使用的 LoRA（画风覆盖或工作流默认，加上用户选择的角色 LoRA）。没找到时列出缺失文件，征得用户同意后改用 `raw` 或零 LoRA 标准 API；明确说明哪些角色或风格效果不再保留。安装预设包不会安装权重，不自动上传本地 LoRA。
 4. `comfy_api` 按 `node_mapping` 修改提示词、画幅、种子（遵循 `seed_field`）与保存前缀。Krea-2 模板按注册表字段组装 API 图，内置默认模板可在本机使用 `workers/colab_krea2_worker.py` 的 `build_api_prompt` 构图（只用构图函数，不调用旧版远程启动或生成函数）。先验证模型路径、节点、LoRA 链和采样参数；显存不足时先关闭二段放大或降低分辨率，不把 4K 作为默认保证。
 5. 向所选后端的 `POST /prompt` 提交 `{"prompt": graph}`，轮询 `/history/{prompt_id}`，按返回的文件名、子目录和类型通过 `/view` 拉取成品。`base_url` 为 ComfyUI 服务根目录，`system_stats`、`object_info/<节点名>`、`prompt`、`history/{prompt_id}`、`view` 均基于 `base_url` 相对拼接并保留反代子路径前缀（如 `https://host/comfy/` → `https://host/comfy/prompt`）。报告实际完成数量和失败原因，不因提交成功就认定已生成。
 
 ## 成品归档
 
-保存 PNG 和同名 `<stem>_meta.json`，记录实际 `workflow_id`、`engine_id`、`style_id`、`preset`、`aspect`、宽高、种子、`loras`、`core_models`、`full_prompt` 和耗时。目视核对人物、构图与文字，再交付文件路径；用户可在作品画廊刷新并复用配方。
+保存 PNG 和同名 `<stem>_meta.json`，记录实际 `workflow_id`、`engine_id`、`style_id`、`preset`、`aspect`、宽高、实际种子（含 `0`）、`loras`、`core_models`、`full_prompt`、用户提供的 `negative_prompt`（如有）和耗时。目视核对人物、构图与文字，再交付文件路径；用户可在作品画廊刷新并复用配方。

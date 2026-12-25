@@ -36,7 +36,7 @@ function isComfySystemStats(value: unknown): boolean {
     && typeof device.vram_total === 'number' && Number.isFinite(device.vram_total) && device.vram_total >= 0);
 }
 
-async function readBoundedText(
+export async function readBoundedText(
   response: Response,
   maxBytes: number,
   signal: AbortSignal,

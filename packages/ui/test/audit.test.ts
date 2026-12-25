@@ -4,13 +4,14 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { emptyBackendInventory, createDefaultRegistry } from '../../server/src/defaults.js';
 import { applyGalleryReuse, applySavedSettings, readConfirmedBackend } from '../src/App';
+import { commitInlineHttpUrl } from '../src/components/BackendControls';
 import { getHttpReadinessItems, GuideDrawer, shouldShowOnboardingCard } from '../src/components/Onboarding';
 import type { StudioClient } from '../src/lib/client';
 import type { StudioBootstrap, StudioHealth } from '../src/lib/contracts';
 import { attachOrder, hostActions, isUnsupportedAction, sendOrder } from '../src/lib/host';
 import { buildOrder, defaultAspect, initialOrder } from '../src/lib/order';
 import { ThumbnailQueue } from '../src/lib/thumbnails';
-import { CreateTab } from '../src/tabs/CreateTab';
+import { CreateTab, resolveAdvancedOpen } from '../src/tabs/CreateTab';
 import { GalleryEmptyState } from '../src/tabs/GalleryTab';
 
 function bootstrap(): StudioBootstrap {
@@ -39,7 +40,7 @@ function renderCreate(data: StudioBootstrap, options: {
   return renderToStaticMarkup(createElement(CreateTab, {
     data, health: options.health, draft: options.draft ?? initialOrder(data.registry), setDraft: vi.fn(), call, queue: new ThumbnailQueue(call),
     host: options.host ?? hostActions({ message: {} }), saveSettings: vi.fn(), saveBackend: vi.fn(), copy: vi.fn(), onSubmit: vi.fn(),
-    inventoryStale: options.inventoryStale ?? false, backendChanging: false, refreshing: false, retryBootstrap: vi.fn(),
+    inventoryStale: options.inventoryStale ?? false, backendChanging: false, refreshing: false, retryBootstrap: vi.fn().mockResolvedValue(true),
     probeBackend: vi.fn(), openLaunchPage: vi.fn(), onBackendAction: vi.fn(),
     readinessDismissed: options.readinessDismissed,
   }));
@@ -225,11 +226,14 @@ describe('onboarding and readiness guidance', () => {
     const html = renderCreate(data);
     expect(html).toContain('本身不自带免费显卡');
     expect(html).toContain('填入一条示例灵感试试');
+    expect(html).toContain('切到 Colab 一键直连');
     expect(html).toContain('出图前请确认所选工作流及其模型已就绪');
     expect(html).toContain('启用 HTTP 后端并探测连通性');
     expect(html).toContain('展开底模与工作流（进阶）');
     expect(html).not.toContain('底模引擎');
     expect(html).toContain('未配置本地角色 LoRA 目录，不影响正常输出提示词或直接生图');
+    expect(html).toContain('高级参数（Seed / 负向提示词）');
+    expect(html).not.toContain('恢复随机');
 
     data.registry.settings.onboarding_dismissed = true;
     expect(shouldShowOnboardingCard(data.registry)).toBe(false);
@@ -260,6 +264,8 @@ describe('onboarding and readiness guidance', () => {
     });
     expect(colabHtml).toContain('一键创建目录');
     expect(colabHtml).toContain('去导入 Krea-2 预设包');
+    expect(colabHtml).toContain('保存地址');
+    expect(colabHtml).not.toContain('模型预检');
     expect(colabHtml).toContain('待完成的基础设置');
     expect(colabHtml).toContain('出图前还需确认所选工作流及其模型已就绪');
     expect(colabHtml).toContain('aria-label="关闭待完成的基础设置提示"');
@@ -289,6 +295,22 @@ describe('onboarding and readiness guidance', () => {
     expect(renderCreate(data, {
       health: { output_dir_available: true, local_loras_dir_available: false, k2_plugin_dir_available: false },
     })).toContain('不含模型依赖校验');
+    const configuredColabHtml = renderCreate(data, {
+      health: { output_dir_available: true, local_loras_dir_available: false, k2_plugin_dir_available: false },
+    });
+    expect(configuredColabHtml).toContain('模型预检');
+    expect(configuredColabHtml).toContain('改地址');
+
+    const withSeedHtml = renderCreate(freshBootstrap(), {
+      draft: { ...initialOrder(freshBootstrap().registry), seed: '42', negativePrompt: 'blurry' },
+    });
+    expect(withSeedHtml).toContain('恢复随机');
+    expect(withSeedHtml).toContain('value="42"');
+
+    const invalidSeedHtml = renderCreate(freshBootstrap(), {
+      draft: { ...initialOrder(freshBootstrap().registry), seed: '9007199254740992' },
+    });
+    expect(invalidSeedHtml).toContain('Seed 超出安全整数上限');
 
     const ready = getHttpReadinessItems({
       backend: colab,
@@ -339,5 +361,26 @@ describe('onboarding and readiness guidance', () => {
     expect(notify).toHaveBeenCalledExactlyOnceWith(notice.message, true);
     expect(notice.message).toContain('历史工作流未注册，无法恢复历史画风');
     expect(notice.message).not.toContain('已载入作品配方');
+  });
+
+  it('surfaces inline HTTP URL save errors cleanly without unhandled rejections (P3-01)', async () => {
+    const httpBackend = {
+      id: 'colab_tunnel', name: 'Colab Tunnel', type: 'http_comfy' as const, enabled: true,
+      base_url: 'https://replace-with-your-colab-tunnel.invalid',
+    };
+    const saveFail = vi.fn().mockRejectedValue(new Error('磁盘写入失败'));
+    await expect(commitInlineHttpUrl(httpBackend, 'not-a-url', saveFail)).resolves.toMatchObject({ ok: false, error: expect.stringContaining('有效 HTTP') });
+    await expect(commitInlineHttpUrl(httpBackend, 'https://demo.invalid', saveFail)).resolves.toMatchObject({ ok: false, error: expect.stringContaining('占位域名') });
+    await expect(commitInlineHttpUrl(httpBackend, 'https://real-tunnel.example/comfy/', saveFail)).resolves.toEqual({ ok: false, error: '磁盘写入失败' });
+    expect(saveFail).toHaveBeenCalledExactlyOnceWith({ ...httpBackend, base_url: 'https://real-tunnel.example/comfy/' });
+  });
+
+  it('allows collapsing advanced parameters after values are populated (P3-02)', () => {
+    // Auto-opens on empty -> populated transition (e.g. gallery reuse)
+    expect(resolveAdvancedOpen(false, false, true)).toBe(true);
+    // Stays collapsed when user manually collapses while values remain populated
+    expect(resolveAdvancedOpen(false, true, true)).toBe(false);
+    // Stays open when user manually opened with no values
+    expect(resolveAdvancedOpen(true, false, false)).toBe(true);
   });
 });

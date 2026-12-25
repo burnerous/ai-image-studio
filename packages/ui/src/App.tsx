@@ -108,6 +108,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
   const [backendChanging, setBackendChanging] = useState(false);
   const backendWrites = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
+  const bootstrapInFlight = useRef<Promise<boolean> | null>(null);
   const [health, setHealth] = useState<StudioHealth>();
   const [startupError, setStartupError] = useState('');
   const [draft, setDraft] = useState<OrderDraft | null>(null);
@@ -179,20 +180,34 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
         queue.retryMissing();
         notify(message);
       } catch (error) {
+        if (latest.current) publish({ ...latest.current, inventoryStale: true });
         notify(`${message} 重新读取配置失败：${errorText(error)}`, true);
       }
     }), [afterPendingWrites, notify, queue, refresh]);
 
-  async function retryBootstrap() {
-    if (refreshing) return;
-    setRefreshing(true);
+  async function retryBootstrap(options?: { silent?: boolean; forceNew?: boolean }): Promise<boolean> {
+    const existing = bootstrapInFlight.current;
+    if (existing && !options?.forceNew) return existing;
+    const execute = async (): Promise<boolean> => {
+      setRefreshing(true);
+      try {
+        await afterPendingWrites(() => refreshBootstrap());
+        if (!options?.silent) notify('已刷新后端状态。');
+        return true;
+      } catch (error) {
+        if (latest.current) publish({ ...latest.current, inventoryStale: true });
+        notify(errorText(error), true);
+        return false;
+      } finally {
+        setRefreshing(false);
+      }
+    };
+    const promise = existing ? existing.then(() => execute(), () => execute()) : execute();
+    bootstrapInFlight.current = promise;
     try {
-      await afterPendingWrites(() => refreshBootstrap());
-      notify('已刷新后端状态。');
-    } catch (error) {
-      notify(errorText(error), true);
+      return await promise;
     } finally {
-      setRefreshing(false);
+      if (bootstrapInFlight.current === promise) bootstrapInFlight.current = null;
     }
   }
 
@@ -397,7 +412,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
         </div> : <p className="status muted" role="status">正在加载工作台…</p>)}
         {snapshot && tab === 'create' && <CreateTab data={snapshot.data} health={health} draft={draft ?? initialOrder(snapshot.data.registry)}
           setDraft={changeDraft} call={call} queue={queue} host={host.actions} saveSettings={saveSettings} onSubmit={submit} copy={copy}
-          saveBackend={backend => persist(() => call('studio_save_backend', { backend, overwrite: true }), '已保存 Colab 设置。')}
+          saveBackend={(backend, message = '已保存 Colab 设置。') => persist(() => call('studio_save_backend', { backend, overwrite: true }), message)}
           probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
           inventoryStale={snapshot.inventoryStale} backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
           openManage={openManage} openGuide={() => setGuideOpen(true)} ensureOutputDir={ensureOutputDir}

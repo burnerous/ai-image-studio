@@ -73,6 +73,19 @@ export function getHttpReadinessItems({
       items.push({ id: 'direct_models', title: '检查模型源与工作流',
         detail: '使用 Drive 时请按提示在浏览器授权；也支持 rclone 备用或公开 HF 模型直拉。' });
     }
+    if (!hasKrea2Engine) {
+      items.push({
+        id: 'krea2_pack',
+        title: '导入 Krea-2 进阶预设包',
+        detail: 'Colab 启动环境拉取的是 Krea-2 底模；导入预设包仅写入工作流与画风配置，不会下载权重。',
+      });
+    } else if (workflowId === 'starter_t2i' && krea2StarterWorkflow) {
+      items.push({
+        id: 'colab_workflow',
+        title: '切换为 Krea-2 无 LoRA 工作流',
+        detail: '当前选中的是通用 SD1.5 示例工作流，与 Colab 中的 Krea-2 权重不匹配，首次试跑建议先用零 LoRA 档验证。',
+      });
+    }
     return items;
   }
   if (colab && !hasKrea2Engine) {
@@ -99,9 +112,10 @@ export function getHttpReadinessItems({
 }
 
 export function OnboardingCard({
-  hasColabPreset, busy, onTryExample, onSwitchColab, onOpenManage, onOpenGuide, onDismiss,
+  hasColabPreset, colabTarget, busy, onTryExample, onSwitchColab, onOpenManage, onOpenGuide, onDismiss,
 }: {
-  hasColabPreset: boolean;
+  hasColabPreset?: boolean;
+  colabTarget?: 'colab_direct' | 'colab_tunnel' | null;
   busy: boolean;
   onTryExample: () => void;
   onSwitchColab: () => void;
@@ -109,6 +123,8 @@ export function OnboardingCard({
   onOpenGuide: () => void;
   onDismiss: () => void;
 }) {
+  const target = colabTarget ?? (hasColabPreset ? 'colab_tunnel' : null);
+  const directTarget = target === 'colab_direct';
   return <section className="onboarding-card" aria-label="新手起步引导">
     <div className="onboarding-head">
       <div className="onboarding-title">
@@ -136,9 +152,12 @@ export function OnboardingCard({
       </article>
       <article className="route-card">
         <div className="route-head"><strong>③ 使用 Google Colab 云端 GPU</strong><span className="badge">免本地显卡</span></div>
-        <p>使用云端 GPU 时，切到预置 Colab 后端，按清单启动内置笔记本，再填入临时隧道地址并探测连通性。</p>
-        {hasColabPreset
-          ? <button type="button" className="button" disabled={busy} onClick={onSwitchColab}><ExternalLink size={14} aria-hidden="true" />切到 Colab 查看步骤</button>
+        <p>{directTarget
+          ? '推荐「一键直连」：面板内登录 Google、选 L4/A100 一键启动并走认证 WS 隧道直连（也保留手动笔记本隧道备用）。'
+          : '使用云端 GPU 时，切到预置 Colab 后端，按清单启动内置笔记本，再填入临时隧道地址并探测连通性。'}</p>
+        {target
+          ? <button type="button" className="button" disabled={busy} onClick={onSwitchColab}><ExternalLink size={14} aria-hidden="true" />
+            {directTarget ? '切到 Colab 一键直连' : '切到 Colab 查看步骤'}</button>
           : <button type="button" className="button" onClick={() => onOpenManage('backends')}><Wrench size={14} aria-hidden="true" />去配置 Colab 后端</button>}
       </article>
     </div>
@@ -146,7 +165,7 @@ export function OnboardingCard({
 }
 
 export function BackendReadinessCard({
-  backend, items, creatingDir, probing, onCreateOutputDir, onOpenManage, onSelectKrea2Workflow, onProbe, onDismiss,
+  backend, items, creatingDir, probing, onCreateOutputDir, onOpenManage, onSelectKrea2Workflow, onProbe, onOpenColabDrawer, onDismiss,
 }: {
   backend: Backend;
   items: ReadinessItem[];
@@ -156,6 +175,7 @@ export function BackendReadinessCard({
   onOpenManage: (section: ManageSection) => void;
   onSelectKrea2Workflow: () => void;
   onProbe: () => void;
+  onOpenColabDrawer?: () => void;
   onDismiss: () => void;
 }) {
   if (!items.length) return null;
@@ -188,6 +208,8 @@ export function BackendReadinessCard({
               <FolderPlus size={14} aria-hidden="true" />{creatingDir ? '正在创建…' : '一键创建目录'}</button>
             <button type="button" className="button" onClick={() => onOpenManage('backends')}>修改目录</button>
           </>}
+          {item.id === 'direct_login' && onOpenColabDrawer && <button type="button" className="button primary" onClick={onOpenColabDrawer}>
+            打开 Colab 运行抽屉</button>}
           {item.id === 'krea2_pack' && <button type="button" className="button primary" onClick={() => onOpenManage('packs')}>去导入 Krea-2 预设包</button>}
           {item.id === 'colab_workflow' && <button type="button" className="button primary" onClick={onSelectKrea2Workflow}>一键切到 Krea-2 无 LoRA 工作流</button>}
           {item.id === 'probe' && <button type="button" className="button primary" disabled={probing || !backend.enabled} onClick={onProbe}>
@@ -258,9 +280,9 @@ export function GuideDrawer({
         </div>
         <div>
           <strong>使用 Google Colab 远程 GPU</strong>
-          <small>切到 Colab 后端 → 点「打开启动页」运行 4 个单元 → 复制 <code>trycloudflare.com</code> 填入 <code>base_url</code> → 导入 Krea-2 预设包并选无 LoRA 工作流试跑。</small>
+          <small>推荐切到「Google Colab 一键直连」→ 抽屉检测 <code>uv</code> 并登录 Google → 选 GPU 一键启动 → 导入 Krea-2 预设包并选无 LoRA 工作流试跑。也保留零 Python 的 Cloudflare 手动隧道作为备用。</small>
           <div className="button-row">
-            <button type="button" className="button" onClick={() => jump('backends')}>配置 Colab 地址</button>
+            <button type="button" className="button" onClick={() => jump('backends')}>管理 Colab 后端</button>
             <button type="button" className="button" onClick={() => jump('packs')}>导入 Krea-2 预设包</button>
           </div>
         </div>

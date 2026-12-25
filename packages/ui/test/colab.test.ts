@@ -5,7 +5,7 @@ import { expect, expectTypeOf, it, vi } from 'vitest';
 import { createDefaultRegistry } from '../../server/src/defaults.js';
 import { backendSchema } from '../../server/src/schema.js';
 import { adoptWeb, adoptWithAccount, AssignStrip, colabPollIntervalMs, colabStopAction, colabStopRequest,
-  displayedAccelerator, RetryStrip, startWithAccount } from '../src/components/ColabControls';
+  consumeColabDrawerTrigger, displayedAccelerator, RetryStrip, startWithAccount } from '../src/components/ColabControls';
 import { RuntimeFields } from '../src/components/ColabFields';
 import { ColabDrawer, DriveConsent, WebRuntimeGuide } from '../src/components/ColabDrawer';
 import { getHttpReadinessItems } from '../src/components/Onboarding';
@@ -26,13 +26,33 @@ it.each<[ColabPhase | undefined, number]>([
   expect(colabPollIntervalMs(phase)).toBe(expected);
 });
 
-it('provides native setup guidance instead of the notebook tunnel checklist', () => {
+it('provides native setup guidance with Krea-2 workflow guardrails instead of the notebook tunnel checklist', () => {
   const items = getHttpReadinessItems({ backend, registry, snapshot: null, workflowId: 'starter_t2i' });
-  expect(items.map(item => item.id)).toEqual(['direct_login', 'direct_models']);
+  expect(items.map(item => item.id)).toEqual(['direct_login', 'direct_models', 'krea2_pack']);
   expect(JSON.stringify(items)).toContain('一键启动');
   expect(JSON.stringify(items)).not.toMatch(/trycloudflare|base_url|临时隧道|OAuth 桌面客户端/);
-  expect(getHttpReadinessItems({ backend, registry, workflowId: 'starter_t2i',
-    snapshot: { source: 'colab_direct', status: 'ready', summary: 'ready', updated_at: new Date().toISOString() } })).toEqual([]);
+
+  const readySnapshot = { source: 'colab_direct' as const, status: 'ready' as const, summary: 'ready', updated_at: new Date().toISOString() };
+  expect(getHttpReadinessItems({ backend, registry, workflowId: 'starter_t2i', snapshot: readySnapshot }).map(item => item.id))
+    .toEqual(['krea2_pack']);
+
+  const withKrea = structuredClone(registry);
+  withKrea.engines.push({ id: 'krea2_turbo', name: 'Krea 2 Turbo', family: 'krea2', core_models: {}, aspect_resolutions: { '1:1': [1024, 1024] } });
+  withKrea.workflows.push({ id: 'krea2_standard_api', name: 'Krea 2 Turbo 标准 API', engine_id: 'krea2_turbo', mode: 'template', preset_key: 'raw' });
+  expect(getHttpReadinessItems({ backend, registry: withKrea, workflowId: 'starter_t2i', snapshot: readySnapshot }).map(item => item.id))
+    .toEqual(['colab_workflow']);
+  expect(getHttpReadinessItems({ backend, registry: withKrea, workflowId: 'krea2_standard_api', snapshot: readySnapshot })).toEqual([]);
+});
+
+it('consumes the external drawer trigger once so remounting ColabControls does not replay it (P3-03)', () => {
+  let trigger = 1;
+  const opened: ('oauth' | 'drive')[] = [];
+  expect(consumeColabDrawerTrigger(trigger, 'needs_drive_consent', (mode) => opened.push(mode), () => { trigger = 0; })).toBe(true);
+  expect(opened).toEqual(['drive']);
+  expect(trigger).toBe(0);
+  // Simulated remount with consumed trigger
+  expect(consumeColabDrawerTrigger(trigger, 'idle', (mode) => opened.push(mode), () => { trigger = 0; })).toBe(false);
+  expect(opened).toEqual(['drive']);
 });
 
 it('preserves common editor fields but drops incompatible endpoint fields', () => {

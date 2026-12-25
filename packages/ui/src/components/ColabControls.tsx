@@ -1,4 +1,4 @@
-import { RefreshCw } from 'lucide-react';
+import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ColabActionableError, ColabAssignProgress, ColabPhase, ColabStartOptions, ColabStateSnapshot, DirectBackend } from '../lib/contracts';
 import { StudioToolError } from '../lib/client';
@@ -37,6 +37,18 @@ export function colabStopRequest(backendId: string, phase?: ColabPhase, confirme
 export function displayedAccelerator(runtime: string | undefined, selected: DirectBackend['accelerator']) {
   const actual = runtime?.match(/^Colab (\w+)$/)?.[1];
   return actual === 'NONE' || actual === 'T4' || actual === 'L4' || actual === 'A100' ? actual : selected;
+}
+
+export function consumeColabDrawerTrigger(
+  trigger: number,
+  phase: ColabPhase | undefined,
+  openDrawer: (mode: 'oauth' | 'drive') => void,
+  onHandled?: () => void,
+): boolean {
+  if (trigger <= 0) return false;
+  openDrawer(phase === 'needs_drive_consent' ? 'drive' : 'oauth');
+  onHandled?.();
+  return true;
 }
 
 async function selectAcceptedAccount(call: ColabHost['call'], result: ColabStateSnapshot, isCurrent: () => boolean, email?: string, previous?: string) {
@@ -99,10 +111,18 @@ export function RetryStrip({ error, retry, adoptWeb, adoptOnly, disabled }: {
 }
 
 type Props = ColabHost & {
-  backend: DirectBackend; backendChanging: boolean; retryBootstrap: () => Promise<void>;
+  backend: DirectBackend; backendChanging: boolean;
+  retryBootstrap: (options?: { silent?: boolean; forceNew?: boolean }) => Promise<boolean>;
+  drawerTrigger?: number;
+  onDrawerTriggerHandled?: () => void;
+  onRuntimeChange?: (endpoint: string | undefined) => void;
+  preflightBackend?: (backendId: string) => Promise<void>;
+  preflighting?: boolean;
 };
 
-export function ColabControls({ backend, backendChanging, retryBootstrap, ...host }: Props) {
+export function ColabControls({
+  backend, backendChanging, retryBootstrap, drawerTrigger = 0, onDrawerTriggerHandled, onRuntimeChange, preflightBackend, preflighting = false, ...host
+}: Props) {
   const { call } = host;
   const backendId = backend.id;
   const [state, setState] = useState<ColabStateSnapshot>();
@@ -126,6 +146,13 @@ export function ColabControls({ backend, backendChanging, retryBootstrap, ...hos
   useEffect(() => {
     setQuick({ accelerator: backend.accelerator, launch_profile: backend.launch_profile });
   }, [backend.accelerator, backend.launch_profile]);
+  const onTriggerHandled = useRef(onDrawerTriggerHandled);
+  useEffect(() => { onTriggerHandled.current = onDrawerTriggerHandled; }, [onDrawerTriggerHandled]);
+  const onRuntimeChangeRef = useRef(onRuntimeChange);
+  useEffect(() => { onRuntimeChangeRef.current = onRuntimeChange; }, [onRuntimeChange]);
+  useEffect(() => {
+    consumeColabDrawerTrigger(drawerTrigger, state?.phase, setDrawer, onTriggerHandled.current);
+  }, [drawerTrigger]);
 
   const accept = useCallback((next: ColabStateSnapshot) => {
     if (!mounted.current || next.backendId !== backendId) return;
@@ -133,6 +160,7 @@ export function ColabControls({ backend, backendChanging, retryBootstrap, ...hos
     previous.current = next;
     setState(next);
     if (next.phase !== 'authorizing') setLoginUrl('');
+    onRuntimeChangeRef.current?.(next.phase === 'ready' ? next.endpoint : undefined);
     if (last && (last.phase !== next.phase || last.transport !== next.transport) &&
       (next.phase === 'idle' || next.phase === 'ready')) void bootstrap.current();
   }, [backendId]);
@@ -278,6 +306,10 @@ export function ColabControls({ backend, backendChanging, retryBootstrap, ...hos
           <button type="button" className="button" disabled={locked || !account || !!state.runtime}
             onClick={startWeb}>网页开卡接管</button>
         </>)}
+      {ready && preflightBackend && <button type="button" className="button" disabled={locked || preflighting}
+        onClick={() => void preflightBackend(backendId)}>
+        <ShieldCheck size={13} aria-hidden="true" />{preflighting ? '正在预检…' : '模型预检'}
+      </button>}
       {stop && <button type="button" className="button backend-stop" disabled={stop.disabled}
         onClick={() => requestStop()}>{stop.label}</button>}
       <button type="button" className="button" disabled={!state} aria-label="运行抽屉" aria-expanded={!!drawer} aria-haspopup="dialog"

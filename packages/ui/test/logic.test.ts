@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { createDefaultRegistry } from '../../server/src/defaults.js';
 import { mergePresetPack } from '../../server/src/presets-pack.js';
 import { createStudioClient, installPresetPack, listPresetPacks, readToolResult } from '../src/lib/client';
-import type { CharacterEntry, GalleryDetail, ThumbnailResult } from '../src/lib/contracts';
+import type { CharacterEntry, GalleryDetail, PreflightResult, ThumbnailResult } from '../src/lib/contracts';
 import { hostActions, openExternalLink, openOriginalInSidePane, sendBackendAction, sendOrder, toFileUri } from '../src/lib/host';
-import { buildBackendAction, buildOrder, initialOrder, selectStyle } from '../src/lib/order';
+import { buildBackendAction, buildOrder, initialOrder, parseOrderSeed, selectStyle } from '../src/lib/order';
+import { createPreflightCoordinator } from '../src/lib/preflight';
+import type { PreflightViewState } from '../src/lib/preflight';
 import { galleryToOrder, galleryToStyle, reuseNotice } from '../src/lib/recipes';
 import { fetchThumbnailBatches, ThumbnailQueue } from '../src/lib/thumbnails';
 import type { StudioClient } from '../src/lib/client';
@@ -85,6 +87,194 @@ describe('studio_order_v1', () => {
     expect(selectStyle({ ...current, workflowId: 'removed' }, starter, registry)).toMatchObject({
       engineId: starter.engine_id, workflowId: starter.workflow_id, styleId: starter.id, aspect: '3:2',
     });
+  });
+
+  it('validates safe integer seeds and serializes optional seed and negative_prompt without affecting default orders', () => {
+    expect(parseOrderSeed('')).toEqual({ ok: true, value: null });
+    expect(parseOrderSeed('0')).toEqual({ ok: true, value: 0 });
+    expect(parseOrderSeed(String(Number.MAX_SAFE_INTEGER))).toEqual({ ok: true, value: Number.MAX_SAFE_INTEGER });
+    expect(parseOrderSeed('9007199254740992').ok).toBe(false);
+    expect(parseOrderSeed('-1').ok).toBe(false);
+    expect(parseOrderSeed('12.5').ok).toBe(false);
+    expect(parseOrderSeed('abc').ok).toBe(false);
+
+    const registry = createDefaultRegistry();
+    const base = initialOrder(registry);
+    expect(buildOrder(base, registry, [])?.payload.studio_order_v1).not.toHaveProperty('seed');
+    expect(buildOrder(base, registry, [])?.payload.studio_order_v1).not.toHaveProperty('negative_prompt');
+    expect(buildOrder({ ...base, seed: '9007199254740992' }, registry, [])).toBeNull();
+
+    const custom = buildOrder({ ...base, seed: '12345', negativePrompt: '  blurry, watermark  ' }, registry, []);
+    expect(custom?.payload.studio_order_v1).toMatchObject({ seed: 12345, negative_prompt: 'blurry, watermark' });
+    expect(custom?.summary).toContain('Seed 12345');
+    expect(custom?.message).toContain('负向提示词：blurry, watermark');
+  });
+
+  it('restores safe gallery seeds and negative prompts and warns when an unsafe integer seed is reset', () => {
+    const registry = withKreaPack();
+    const restored = galleryToOrder({
+      filename: 'ok.png', path: 'D:/Outputs/ok.png', mtimeMs: 1, size: 100,
+      meta: { workflow_id: 'krea2_standard_api', engine_id: 'krea2_turbo', seed: 987654321, negative_prompt: 'lowres' },
+    }, registry, []);
+    expect(restored.draft).toMatchObject({ seed: '987654321', negativePrompt: 'lowres' });
+    expect(restored.seedRestored).toBe(true);
+    expect(restored.seedUnsafe).toBe(false);
+    expect(reuseNotice(restored)).toEqual({
+      message: '已载入作品配方（含原图 Seed，可在高级参数中清除以恢复随机）。',
+      isWarning: false,
+    });
+
+    const unsafe = galleryToOrder({
+      filename: 'big.png', path: 'D:/Outputs/big.png', mtimeMs: 1, size: 100,
+      meta: { workflow_id: 'krea2_standard_api', engine_id: 'krea2_turbo', seed: '9007199254740992' },
+    }, registry, []);
+    expect(unsafe.draft.seed).toBe('');
+    expect(unsafe.seedRestored).toBe(false);
+    expect(unsafe.seedUnsafe).toBe(true);
+    expect(reuseNotice(unsafe)).toMatchObject({
+      isWarning: true,
+      message: expect.stringContaining('超出安全整数范围'),
+    });
+
+    // P2-06: seed=0 (numeric & string) + Chinese negative_prompt end-to-end round trip.
+    for (const rawSeed of [0, '0'] as const) {
+      const zeroRoundTrip = galleryToOrder({
+        filename: 'zero.png', path: 'D:/Outputs/zero.png', mtimeMs: 1, size: 100,
+        meta: {
+          workflow_id: 'krea2_standard_api',
+          engine_id: 'krea2_turbo',
+          seed: rawSeed,
+          negative_prompt: '低画质，水印，多余的手指',
+        },
+      }, registry, []);
+      expect(zeroRoundTrip.draft).toMatchObject({ seed: '0', negativePrompt: '低画质，水印，多余的手指' });
+      expect(zeroRoundTrip.seedRestored).toBe(true);
+      expect(zeroRoundTrip.seedUnsafe).toBe(false);
+      const order = buildOrder(zeroRoundTrip.draft, registry, []);
+      expect(order?.payload.studio_order_v1).toMatchObject({
+        seed: 0,
+        negative_prompt: '低画质，水印，多余的手指',
+      });
+      expect(order?.summary).toContain('Seed 0');
+      expect(order?.message).toContain('负向提示词：低画质，水印，多余的手指');
+    }
+  });
+});
+
+describe('preflight client contract and async coordination', () => {
+  const missingResult: PreflightResult = {
+    backend_id: 'http_comfy_local',
+    ready: false,
+    summary: '预检未完全通过（缺 1 个底模）',
+    latency_ms: 15,
+    checked_at: '2026-12-25T00:00:00.000Z',
+    counts: { core_models: 1, style_loras: 0, character_loras: 0, total_remote_loras: 0, discovered_core_models: 1 },
+    inventory_truncated: false,
+    partial_refresh: false,
+    missing_nodes: [],
+    missing_models: ['SDXL/missing.safetensors'],
+    missing_loras: [],
+    indeterminate_checks: [],
+    available_checkpoints_sample: ['v1-5.safetensors'],
+  };
+
+  it('returns missing-dependency preflight results through createStudioClient without throwing (P1-01)', async () => {
+    const callServerTool = vi.fn().mockResolvedValue({
+      content: [{ type: 'text', text: 'Preflighted the ComfyUI backend and synced remote inventory.' }],
+      structuredContent: missingResult,
+    });
+    const client = createStudioClient({ callServerTool });
+    await expect(client('studio_preflight_backend', { backendId: 'http_comfy_local', workflowId: 'starter_t2i' }))
+      .resolves.toEqual(missingResult);
+  });
+
+  it('aborts and ignores stale preflight responses on selection change, unmount, or failed bootstrap sync (P1-03, P2-05)', async () => {
+    let resolveFirst!: (value: PreflightResult) => void;
+    let firstSignal: AbortSignal | undefined;
+    const states: PreflightViewState[] = [];
+    const call = vi.fn<StudioClient>((_name, _args, options) => {
+      firstSignal = options?.signal;
+      return new Promise<PreflightResult>((resolve) => { resolveFirst = resolve; }) as never;
+    });
+    const retryBootstrap = vi.fn().mockResolvedValue(true);
+    const refreshCharacters = vi.fn().mockResolvedValue(true);
+
+    const coordinator = createPreflightCoordinator({
+      call,
+      retryBootstrap,
+      refreshCharacters,
+      onChange: (next) => states.push(next),
+    });
+
+    const pending = coordinator.run({ backendId: 'a', workflowId: 'w1', styleId: null, characters: [] });
+    expect(states.at(-1)).toEqual({ running: true, result: null, error: '', syncWarning: '' });
+    coordinator.invalidate();
+    expect(firstSignal?.aborted).toBe(true);
+    expect(states.at(-1)).toEqual({ running: false, result: null, error: '', syncWarning: '' });
+
+    resolveFirst(missingResult);
+    await pending;
+    expect(retryBootstrap).not.toHaveBeenCalled();
+    expect(refreshCharacters).not.toHaveBeenCalled();
+    expect(states.at(-1)).toEqual({ running: false, result: null, error: '', syncWarning: '' });
+
+    // P2-05: failed bootstrap refresh must not trigger stale character refresh and must surface syncWarning.
+    const retryFailed = vi.fn().mockResolvedValue(false);
+    const refreshAfterFail = vi.fn().mockResolvedValue(true);
+    const failedStates: PreflightViewState[] = [];
+    const coordinator2 = createPreflightCoordinator({
+      call: vi.fn<StudioClient>().mockResolvedValue(missingResult as never),
+      retryBootstrap: retryFailed,
+      refreshCharacters: refreshAfterFail,
+      onChange: (next) => failedStates.push(next),
+    });
+    await coordinator2.run({ backendId: 'a', workflowId: 'w1', styleId: null, characters: [] });
+    expect(retryFailed).toHaveBeenCalledExactlyOnceWith({ silent: true, forceNew: true });
+    expect(refreshAfterFail).not.toHaveBeenCalled();
+    expect(failedStates.at(-1)?.syncWarning).toContain('刷新工作台配置失败');
+
+    // P2-R04: failed character refresh after successful bootstrap must surface syncWarning.
+    const charFailStates: PreflightViewState[] = [];
+    const coordinatorCharFail = createPreflightCoordinator({
+      call: vi.fn<StudioClient>().mockResolvedValue(missingResult as never),
+      retryBootstrap: vi.fn().mockResolvedValue(true),
+      refreshCharacters: vi.fn().mockResolvedValue(false),
+      onChange: (next) => charFailStates.push(next),
+    });
+    await coordinatorCharFail.run({ backendId: 'a', workflowId: 'w1', styleId: null, characters: [] });
+    expect(charFailStates.at(-1)?.syncWarning).toContain('刷新本地角色同步状态失败');
+
+    // P1-R03: stale loaded character with synced=true must not mark synced_on_backend=true when authoritative inventory is empty.
+    const emptyInvRegistry = withKreaPack();
+    const orderWithEmptyInv = buildOrder({
+      ...initialOrder(emptyInvRegistry),
+      characters: [{ name: mainCharacter.name, lora_rel: mainCharacter.lora_rel, strength: 0.8 }],
+    }, emptyInvRegistry, [], [mainCharacter]);
+    expect(orderWithEmptyInv?.payload.studio_order_v1.characters).toEqual([
+      expect.objectContaining({ lora_rel: mainCharacter.lora_rel, synced_on_backend: false }),
+    ]);
+
+    // Unmount (dispose) during in-flight preflight aborts and suppresses bootstrap/character refresh.
+    let resolveUnmount!: (value: PreflightResult) => void;
+    let unmountSignal: AbortSignal | undefined;
+    const retryAfterUnmount = vi.fn().mockResolvedValue(true);
+    const refreshAfterUnmount = vi.fn().mockResolvedValue(true);
+    const coordinator3 = createPreflightCoordinator({
+      call: vi.fn<StudioClient>((_name, _args, options) => {
+        unmountSignal = options?.signal;
+        return new Promise<PreflightResult>((resolve) => { resolveUnmount = resolve; }) as never;
+      }),
+      retryBootstrap: retryAfterUnmount,
+      refreshCharacters: refreshAfterUnmount,
+      onChange: () => {},
+    });
+    const unmountRun = coordinator3.run({ backendId: 'a', workflowId: 'w1', styleId: null, characters: [] });
+    coordinator3.dispose();
+    expect(unmountSignal?.aborted).toBe(true);
+    resolveUnmount(missingResult);
+    await unmountRun;
+    expect(retryAfterUnmount).not.toHaveBeenCalled();
+    expect(refreshAfterUnmount).not.toHaveBeenCalled();
   });
 });
 
@@ -208,9 +398,10 @@ describe('gallery recipes', () => {
     const result = galleryToOrder(gallery, withKreaPack(), [mainCharacter]);
     expect(result).toEqual({
       workflowMissing: false, styleMissing: false, styleStatus: 'none', charactersPartial: false,
+      seedRestored: false, seedUnsafe: false,
       draft: {
         engineId: 'krea2_turbo', workflowId: 'krea2_graphic', styleId: null,
-        aspect: '4:5', idea: '雨夜海报', count: 1, preGenAsk: false,
+        aspect: '4:5', idea: '雨夜海报', count: 1, preGenAsk: false, seed: '', negativePrompt: '',
         characters: [{ name: '星灯旅人', lora_rel: mainCharacter.lora_rel, strength: 0.93 }],
       },
     });

@@ -793,6 +793,33 @@ dialog[data-closing="true"]::backdrop { opacity: 0; }
 }
 .studio-select-check { flex: none; color: var(--focus); }
 
+.inline-url-form {
+  flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding-block-start: 6px; border-block-start: 1px dashed var(--line);
+}
+.inline-url-form input { flex: 1 1 220px; min-inline-size: 0; min-block-size: 31px; padding: 4px 8px; font-size: .84rem; }
+.inline-url-error { flex: 1 1 100%; color: var(--danger); font-size: .8rem; }
+
+.preflight-strip {
+  margin-block-start: 8px; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+}
+.preflight-strip.preflight-ok {
+  color: var(--success, var(--ink));
+  background: var(--success-bg, var(--panel));
+  border-color: var(--color-border-success, var(--line));
+}
+.preflight-body { display: grid; gap: 3px; flex: 1 1 auto; min-inline-size: 0; }
+.preflight-title { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; }
+.preflight-body small { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+
+.advanced-params { padding-block-start: 4px; border-block-start: 1px dashed var(--line); display: grid; gap: 8px; }
+.advanced-toggle { justify-content: flex-start; padding-inline: 2px; min-block-size: 28px; font-size: .84rem; }
+.advanced-toggle .badge { margin-block-start: 0; }
+.advanced-body { padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.seed-row { display: flex; gap: 6px; align-items: center; }
+.seed-row input { flex: 1 1 auto; min-inline-size: 0; }
+.seed-row .button { flex: none; min-block-size: 34px; padding: 4px 9px; font-size: .82rem; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: .001ms !important;

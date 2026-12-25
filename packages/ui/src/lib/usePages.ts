@@ -17,19 +17,21 @@ export function usePages<Item, Result extends Page<Item>>(
   }>({ items: [], loading: true });
   const active = useRef<AbortController | null>(null);
 
-  const load = useCallback(async (page: number) => {
+  const load = useCallback(async (page: number): Promise<boolean> => {
     active.current?.abort();
     const request = new AbortController();
     active.current = request;
     setState((prev) => ({ ...(page === 1 ? { items: [] } : prev), loading: true, error: undefined }));
     try {
       const result = await fetch(page, request.signal);
-      if (request.signal.aborted) return;
+      if (request.signal.aborted) return false;
       setState((prev) => ({
         items: page === 1 ? result.items : [...prev.items, ...result.items], page: result, loading: false,
       }));
+      return true;
     } catch (error) {
       if (!request.signal.aborted) setState((prev) => ({ ...prev, loading: false, error: errorText(error) }));
+      return false;
     }
   }, [fetch]);
 
@@ -42,7 +44,7 @@ export function usePages<Item, Result extends Page<Item>>(
     ...state,
     hasMore: page ? page.hasMore ?? (page.page * page.pageSize < page.total) : false,
     more: () => { if (!state.loading) void load((page?.page ?? 0) + 1); },
-    refresh: () => { void load(1); },
+    refresh: () => load(1),
   };
 }
 
