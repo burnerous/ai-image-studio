@@ -22,8 +22,9 @@
   --ink: var(--color-text-primary, var(--fallback-ink));
   --muted: var(--color-text-secondary, var(--fallback-muted));
   --line: var(--color-border-secondary, var(--color-border-primary, var(--fallback-line)));
-  --accent: var(--color-background-inverse, var(--fallback-accent));
-  --inverse: var(--bg);
+  /* host may report background-inverse as near-white, making primary buttons white-on-white */
+  --accent: var(--fallback-accent);
+  --inverse: var(--fallback-inverse);
   --focus: var(--color-ring-primary, var(--fallback-accent));
   --info-bg: var(--color-background-info, var(--fallback-info));
   --success: var(--color-text-success, var(--fallback-success));
