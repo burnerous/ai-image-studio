@@ -22,7 +22,7 @@
   --ink: var(--color-text-primary, var(--fallback-ink));
   --muted: var(--color-text-secondary, var(--fallback-muted));
   --line: var(--color-border-secondary, var(--color-border-primary, var(--fallback-line)));
-  /* host may report background-inverse as near-white, making primary buttons white-on-white */
+  /* safe defaults before host contrast checks; runtime overrides --accent/--inverse when accessible */
   --accent: var(--fallback-accent);
   --inverse: var(--fallback-inverse);
   --focus: var(--color-ring-primary, var(--fallback-accent));
@@ -335,7 +335,7 @@ legend { margin: 0 0 7px; padding: 0; font-weight: 650; font-size: .93rem; }
 .colab-bar .backend-buttons { max-inline-size: 100%; }
 .colab-bar select, .colab-bar .studio-select { inline-size: auto; min-inline-size: 0; max-inline-size: min(21ch, 100%); }
 .colab-bar select { min-block-size: 29px; padding: 3px 6px; font-size: .83rem; }
-.colab-badge { padding: 0 5px; border-radius: 9px; background: var(--info-bg); color: var(--accent); font-size: .76rem; }
+.colab-badge { padding: 0 5px; border-radius: 9px; background: var(--info-bg); color: var(--color-text-info, var(--ink)); font-size: .76rem; }
 .colab-bar .colab-strip { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; overflow-wrap: anywhere; }
 .colab-drawer, .colab-drawer section, .colab-consent { display: grid; gap: 10px; min-inline-size: 0; }
 .colab-drawer section { scroll-margin-block-start: 62px; }
@@ -489,7 +489,7 @@ legend { margin: 0 0 7px; padding: 0; font-weight: 650; font-size: .93rem; }
 .button:active:enabled { transform: translateY(0) scale(.985); }
 .button:disabled { background: var(--disabled); box-shadow: none; }
 .button.primary { color: var(--inverse); background: var(--accent); border-color: var(--accent); }
-.button.primary:hover:enabled { background: color-mix(in srgb, var(--accent) 88%, var(--bg)); }
+.button.primary:hover:enabled { background: var(--accent); border-color: var(--accent); }
 
 /* L2: Secondary primary buttons stay calm at rest and illuminate on hover/focus */
 .button.primary::before {

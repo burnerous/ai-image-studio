@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import { z } from 'zod';
 import { parseHttpUrl } from '../../../server/src/httpUrl.js';
 import { errorText, objectOf, StudioToolError } from './client';
+import { syncHostAccentContrast, type StyleTarget } from './themeContrast';
 
 type Surface = 'aux_pane' | 'global' | 'unknown';
 export type SubmissionResult = 'sent' | 'unsupported' | 'failed';
@@ -142,21 +143,63 @@ export async function attachOrder(
 const appInfo = { name: 'AI Image Studio', version: '0.4.0' };
 const capabilities = {};
 
+type HostStyleVariables = NonNullable<NonNullable<McpUiHostContext['styles']>['variables']>;
+
+export function syncHostThemeStyles(
+  root: StyleTarget,
+  context: Pick<McpUiHostContext, 'theme' | 'styles'> | undefined,
+  appliedVars: Set<string>,
+  applyVars: (vars: HostStyleVariables) => void = (vars) => applyHostStyleVariables(vars),
+  applyTheme: (theme: NonNullable<McpUiHostContext['theme']>) => void = applyDocumentTheme,
+) {
+  if (context?.theme) applyTheme(context.theme);
+  const variables = context?.styles?.variables;
+  const varMap = (variables ?? {}) as Record<string, string | undefined>;
+  for (const key of [...appliedVars]) {
+    if (varMap[key] === undefined) {
+      root.style.removeProperty(key);
+      appliedVars.delete(key);
+    }
+  }
+  if (variables) {
+    applyVars(variables);
+    for (const [key, value] of Object.entries(varMap)) {
+      if (value !== undefined) appliedVars.add(key);
+    }
+  }
+  return syncHostAccentContrast(root, {
+    theme: context?.theme,
+    variables: varMap,
+  });
+}
+
+export function clearHostThemeStyles(root: StyleTarget, appliedVars: Set<string>) {
+  for (const key of appliedVars) {
+    root.style.removeProperty(key);
+  }
+  appliedVars.clear();
+  root.style.removeProperty('--accent');
+  root.style.removeProperty('--inverse');
+}
+
 export function useStudioHost() {
   const connection = useApp({ appInfo, capabilities, autoResize: false });
   const { app, isConnected } = connection;
   const [actions, setActions] = useState(() => hostActions(undefined));
   useEffect(() => {
     if (!app || !isConnected) return;
+    const appliedVars = new Set<string>();
     const sync = () => {
       const context = app.getHostContext();
       setActions(hostActions(app.getHostCapabilities(), context));
-      if (context?.theme) applyDocumentTheme(context.theme);
-      if (context?.styles?.variables) applyHostStyleVariables(context.styles.variables);
+      syncHostThemeStyles(document.documentElement, context, appliedVars);
     };
     app.addEventListener('hostcontextchanged', sync);
     sync();
-    return () => app.removeEventListener('hostcontextchanged', sync);
+    return () => {
+      app.removeEventListener('hostcontextchanged', sync);
+      clearHostThemeStyles(document.documentElement, appliedVars);
+    };
   }, [app, isConnected]);
   return { ...connection, actions };
 }
