@@ -30,13 +30,16 @@ describe('built Studio HTML', () => {
     expect(html).not.toMatch(/\b(?:localStorage|sessionStorage|IndexedDB|document\s*\.\s*cookie)\b/i);
   });
 
-  it('uses the Studio background for text on accent fills in dark hosts', async () => {
+  it('uses safe Studio fallback accent/inverse defaults before host contrast checks', async () => {
     const html = await readFile(appHtmlPath, 'utf8');
     const css = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(([, block]) => block).join('\n');
     expect(css).not.toContain('--color-text-inverse');
+    expect(css).not.toContain('--color-background-inverse');
     const styles = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const accent = [...styles.matchAll(/[{;]\s*--accent\s*:\s*([^;}]*)/g)];
     const inverse = [...styles.matchAll(/[{;]\s*--inverse\s*:\s*([^;}]*)/g)];
-    expect(inverse.map(([, value]) => value.replace(/\s+/g, ''))).toEqual(['var(--bg)']);
+    expect(accent.map(([, value]) => value.replace(/\s+/g, ''))).toEqual(['var(--fallback-accent)']);
+    expect(inverse.map(([, value]) => value.replace(/\s+/g, ''))).toEqual(['var(--fallback-inverse)']);
 
     const rules = [...styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
     for (const selector of ['.concept-num', '.button.primary']) {
@@ -48,8 +51,22 @@ describe('built Studio HTML', () => {
       expect(backgrounds.length, selector).toBeGreaterThan(0);
       expect(colors.length, selector).toBeGreaterThan(0);
       for (const background of backgrounds) expect(background, selector).toBe('background:var(--accent)');
-      for (const color of colors) expect(color, selector).toMatch(/^color:var\(--(?:inverse|bg)\)$/);
+      for (const color of colors) expect(color, selector).toBe('color:var(--inverse)');
     }
+
+    const primaryHoverBackgrounds = rules
+      .filter(([, selectors]) => selectors.split(',').some((part) => part.trim() === '.button.primary:hover:enabled'))
+      .flatMap(([, , body]) => body.replace(/\s+/g, '').split(';'))
+      .filter((decl) => /^background:/i.test(decl));
+    expect(primaryHoverBackgrounds.length).toBeGreaterThan(0);
+    for (const bg of primaryHoverBackgrounds) expect(bg, '.button.primary:hover:enabled').toBe('background:var(--accent)');
+
+    const colabBadgeColors = rules
+      .filter(([, selectors]) => selectors.split(',').some((part) => part.trim() === '.colab-badge'))
+      .flatMap(([, , body]) => body.replace(/\s+/g, '').split(';'))
+      .filter((decl) => /^color:/i.test(decl));
+    expect(colabBadgeColors.length).toBeGreaterThan(0);
+    for (const color of colabBadgeColors) expect(color, '.colab-badge').not.toBe('color:var(--accent)');
   });
 
   it('serves the identical built file through MCP with the MCP App resource MIME', async () => {
