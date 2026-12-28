@@ -198,7 +198,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   const store = new StudioStore(options.dataDir ?? resolveDataDir());
   await store.initialize();
   const thumbnails = new ThumbnailService(store.dataDir);
-  const server = new McpServer({ name: 'ai-image-studio', version: '0.4.0' });
+  const server = new McpServer({ name: 'ai-image-studio', version: '0.4.1' });
   const colab = new ColabRuntimeManager(store, options.fetchImpl, undefined, options.colabBridge);
   const colabInventories = new Map<string, { endpoint: string; inventory: BackendInventory }>();
   const liveRemoteInventory = (registry: Registry, inventory: RemoteInventory) =>
