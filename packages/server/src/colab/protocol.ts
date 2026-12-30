@@ -14,6 +14,7 @@ export type Assignment = z.infer<typeof assignment>;
 export class ColabError extends Error {
   constructor(readonly code: string, readonly status = 0, consent?: string, xsrfToken?: string, readonly detail?: string) {
     super(code);
+    this.name = 'ColabError';
     if (xsrfToken) protect(xsrfToken);
     Object.defineProperty(this, 'consent_url', { value: consent, enumerable: false });
     Object.defineProperty(this, 'xsrf_token', { value: xsrfToken, enumerable: false });

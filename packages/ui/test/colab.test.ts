@@ -5,7 +5,7 @@ import { expect, expectTypeOf, it, vi } from 'vitest';
 import { createDefaultRegistry } from '../../server/src/defaults.js';
 import { backendSchema } from '../../server/src/schema.js';
 import { adoptWeb, adoptWithAccount, AssignStrip, colabPollIntervalMs, colabStopAction, colabStopRequest,
-  consumeColabDrawerTrigger, displayedAccelerator, RetryStrip, startWithAccount } from '../src/components/ColabControls';
+  consumeColabDrawerTrigger, displayedAccelerator, RetryStrip, shouldShowColabMessage, startWithAccount } from '../src/components/ColabControls';
 import { RuntimeFields } from '../src/components/ColabFields';
 import { ColabDrawer, DriveConsent, WebRuntimeGuide } from '../src/components/ColabDrawer';
 import { getHttpReadinessItems } from '../src/components/Onboarding';
@@ -103,6 +103,26 @@ it('shows uv installation and preparation without requiring a Google client', ()
   for (const label of ['复制安装命令', '重新检测 uv', 'install-uv']) expect(html).toContain(label);
   expect(html).toMatch(/disabled="">一键登录 Google/);
   expect(render({ ...state, bridge_preparing: true })).toContain('首次准备 Colab 组件');
+});
+
+it('renders actionable_error inside the drawer without duplicating the banner message', () => {
+  const errorMsg = 'Colab 桥接组件执行失败：Warning: Scope has changed';
+  const render = (message: string) => renderToStaticMarkup(createElement(ColabDrawer, {
+    backend,
+    state: { ...state, phase: 'idle', actionable_error: { code: 'BRIDGE_FAILED', message: errorMsg } },
+    call: vi.fn(), copy: vi.fn(), openExternalLink: vi.fn(), saveBackend: vi.fn(),
+    run: vi.fn(), busy: false, focusDrive: false, message, loginUrl: '', setLoginUrl: vi.fn(), onClose: vi.fn(),
+  }));
+  const withAlert = render('');
+  expect(withAlert).toContain(errorMsg);
+  expect(withAlert).toContain('role="alert"');
+  const deduplicated = render(errorMsg);
+  expect(deduplicated.split(errorMsg)).toHaveLength(2);
+  expect(deduplicated).not.toContain('class="notice error"');
+  expect(shouldShowColabMessage('', { code: 'BRIDGE_FAILED', message: errorMsg })).toBe(false);
+  expect(shouldShowColabMessage(errorMsg, { code: 'BRIDGE_FAILED', message: errorMsg })).toBe(false);
+  expect(shouldShowColabMessage(errorMsg, { code: 'BRIDGE_FAILED', message: errorMsg }, 'authorizing')).toBe(true);
+  expect(shouldShowColabMessage('其他提示', { code: 'BRIDGE_FAILED', message: errorMsg })).toBe(true);
 });
 
 it('waits for a click for every Drive mode and opens or copies only the supplied URL', () => {

@@ -140,7 +140,7 @@ export async function attachOrder(
   }), '宿主未能附带配置。');
 }
 
-const appInfo = { name: 'AI Image Studio', version: '1.0.0' };
+const appInfo = { name: 'AI Image Studio', version: '1.0.1' };
 const capabilities = {};
 
 type HostStyleVariables = NonNullable<NonNullable<McpUiHostContext['styles']>['variables']>;

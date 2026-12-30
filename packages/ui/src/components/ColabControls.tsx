@@ -34,6 +34,10 @@ export function colabStopRequest(backendId: string, phase?: ColabPhase, confirme
   if (confirmed) return { backendId };
 }
 
+export function shouldShowColabMessage(message: string, actionableError?: ColabActionableError, pending?: ColabPhase): boolean {
+  return Boolean(message && (!actionableError || pending || actionableError.message !== message));
+}
+
 export function displayedAccelerator(runtime: string | undefined, selected: DirectBackend['accelerator']) {
   const actual = runtime?.match(/^Colab (\w+)$/)?.[1];
   return actual === 'NONE' || actual === 'T4' || actual === 'L4' || actual === 'A100' ? actual : selected;
@@ -211,7 +215,7 @@ export function ColabControls({
       else await refresh();
     } catch (error) {
       if (mounted.current && ticket === operation.current) {
-        setMessage(error instanceof StudioToolError && (error.code === 'UV_REQUIRED' || error.code === 'BRIDGE_MISSING')
+        setMessage(error instanceof StudioToolError && error.message
           ? error.message : '操作未完成，请检查配置和运行状态后重试。');
         await refresh();
       }
@@ -317,7 +321,8 @@ export function ColabControls({
         {(waiting || !!state?.logs.length) && <span className="colab-badge">{waiting ? '!' : state?.logs.length}</span>}
       </button>
     </div>
-    {message && <div className="notice warning colab-strip" role="alert">{message}</div>}
+    {shouldShowColabMessage(message, state?.actionable_error, pending) &&
+      <div className="notice warning colab-strip" role="alert">{message}</div>}
     {shown === 'assigning' && <AssignStrip progress={state?.assign_progress} accelerator={quick.accelerator}
       disabled={backendChanging} adoptWeb={startWeb} />}
     {shown === 'waiting_web_runtime' && phase === 'waiting_web_runtime' &&

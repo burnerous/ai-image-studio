@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isProxyUrl } from '../httpUrl.js';
 import { ColabError } from './protocol.js';
-import { protect } from './secrets.js';
+import { protect, redactSecrets } from './secrets.js';
 
 export const UV_INSTALL_COMMAND = process.platform === 'win32'
   ? 'powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"'
@@ -35,6 +35,28 @@ function registerTokens(value: unknown) {
   }
 }
 
+function registerInputSecrets(payload: Record<string, unknown>) {
+  for (const key of ['code', 'code_verifier', 'state', 'access_token', 'refresh_token', 'xsrf_token', 'nbh']) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.length > 0) protect(value);
+  }
+}
+
+function stderrDetail(raw: string, truncated: boolean): string | undefined {
+  if (truncated) {
+    const nl = raw.indexOf('\n');
+    if (nl === -1) return undefined;
+    raw = raw.slice(nl + 1);
+  }
+  const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(-2);
+  if (!lines.length) return undefined;
+  const joined = lines.join(' | ')
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[redacted]@')
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1');
+  const redacted = redactSecrets(joined).replace(/\s+/g, ' ').trim();
+  return redacted ? redacted.slice(0, 160).trim() || undefined : undefined;
+}
+
 export function createUvColabBridge({ executable = 'uv', scriptPath }: { executable?: string; scriptPath?: string } = {}): ColabBridge {
   let available = false, warmed = false;
   function invoke(args: string[], input: string, { proxyUrl, signal, timeoutMs = 120000 }: RunOptions) {
@@ -47,10 +69,12 @@ export function createUvColabBridge({ executable = 'uv', scriptPath }: { executa
     return new Promise<string>((resolve, reject) => {
       const child = spawn(executable, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       let output = '';
-      const fail = (code: string) => {
+      let stderr = '';
+      let stderrTruncated = false;
+      const fail = (code: string, detail?: string) => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
-        reject(new ColabError(code));
+        reject(new ColabError(code, 0, undefined, undefined, detail));
       };
       const terminate = (code: string) => {
         fail(code);
@@ -70,13 +94,16 @@ export function createUvColabBridge({ executable = 'uv', scriptPath }: { executa
           fail('UV_REQUIRED');
         } else fail('BRIDGE_FAILED');
       });
-      child.stderr.resume();
+      child.stderr.setEncoding('utf8').on('data', chunk => {
+        if (stderr.length + chunk.length > 8192) stderrTruncated = true;
+        stderr = (stderr + chunk).slice(-8192);
+      });
       child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
       child.once('close', status => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
         if (status === 0) resolve(output);
-        else fail('BRIDGE_FAILED');
+        else fail('BRIDGE_FAILED', stderrDetail(stderr, stderrTruncated) ?? (status !== null ? `uv exit ${status}` : undefined));
       });
       child.stdin.on('error', () => fail('BRIDGE_FAILED'));
       child.stdin.end(input);
@@ -92,10 +119,11 @@ export function createUvColabBridge({ executable = 'uv', scriptPath }: { executa
       return { available, installCommand: UV_INSTALL_COMMAND };
     },
     async run<T>(command: string, payload: Record<string, unknown>, options: RunOptions = {}) {
+      registerInputSecrets(payload);
       const output = await invoke(['run', '--with', COLAB_CLI_SPEC, 'python', '-X', 'utf8', scriptPath ?? resolveBridgeScriptPath(), command],
         JSON.stringify(payload), options);
       let response;
-      try { response = JSON.parse(output); } catch { throw new ColabError('BRIDGE_FAILED'); }
+      try { response = JSON.parse(output); } catch { throw new ColabError('BRIDGE_FAILED', 0, undefined, undefined, 'invalid bridge output'); }
       if (response?.ok !== true) {
         const xsrfToken = typeof response?.xsrf_token === 'string' ? response.xsrf_token : undefined;
         const detail = typeof response?.detail === 'string' ? response.detail : undefined;

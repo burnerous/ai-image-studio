@@ -16,18 +16,27 @@ export function bridgeMessage(code: string) {
   if (code === 'BRIDGE_MISSING') return '缺少 workers/colab_bridge.py，请重新安装完整的 Studio 插件。';
 }
 
-function formatColabError(code: string, status: number, detail: string, accelerator: DirectBackend['accelerator'], lastCellError?: string, detected?: DirectBackend['accelerator'][]) {
+function formatColabError(code: string, status: number, detail: string, accelerator?: DirectBackend['accelerator'], lastCellError?: string, detected?: DirectBackend['accelerator'][]) {
   const bridged = bridgeMessage(code);
   if (bridged) return bridged;
   if (code === 'GPU_MISMATCH' || code === 'AMBIGUOUS_RUNTIME') {
     const found = detected?.length ? detected.map(gpuLabel).join('、') : '未知型号';
     if (code === 'AMBIGUOUS_RUNTIME') return `检测到多个运行时（${found}），无法确定要接管的笔记本。请选择仅有一个运行时的型号，或在 Colab 中关闭多余的运行时。`;
-    return `检测到运行中的 ${found}，与所选的 ${gpuLabel(accelerator)} 不匹配。请直接接管已有运行时，或先在 Colab 中停止它再重试。`;
+    return `检测到运行中的 ${found}，与所选的 ${gpuLabel(accelerator ?? 'L4')} 不匹配。请直接接管已有运行时，或先在 Colab 中停止它再重试。`;
   }
   if (code === 'UNKNOWN_ACCELERATOR') return '无法识别运行时的加速器型号，已取消接管。请在 Colab 网页中检查运行时类型。';
   if (code === 'RUNTIME_MISSING') return '找不到所选账号和型号的运行时。请在 Colab 网页中确认它仍在运行。';
   if (code === 'WEB_RUNTIME_TIMEOUT') return '等待网页开卡超时。请确认网页使用同一 Google 账号，选择 GPU 并点击「连接」，再试「网页开卡并接管」。';
-  if (code === 'CONNECTION_FAILED') return '无法连接 Colab，请检查网络或代理设置。';
+  if (code === 'LOGIN_BUSY') return '正在准备 Google 登录环境，请稍候。';
+  if (code === 'LOGIN_EXPIRED') return '本次登录会话已过期或被取消，请重新点击「一键登录 Google」。';
+  if (code === 'INVALID_CALLBACK') return '回调地址或授权码无效，请重新发起登录或确认粘贴内容完整。';
+  if (code === 'INVALID_PROXY') return '代理地址格式无效，请使用不含账号密码的 http:// 或 https:// 代理源地址。';
+  if (code === 'MISSING_REQUIRED_SCOPE') return `Google 授权缺少必要权限${detail ? `（${detail}）` : ''}，请重新登录并勾选 Colab 与邮箱权限。`;
+  if (code === 'MISSING_REFRESH_TOKEN') return 'Google 未返回刷新令牌，请重新点击「一键登录 Google」并在授权页重新确认。';
+  if (code === 'SECRETS_WRITE_FAILED') return '无法加密保存 Google 登录凭据（DPAPI 或本地文件写入失败），请检查系统凭据环境与数据目录权限。';
+  if (code === 'OAUTH_ERROR') return `Google 授权失败${detail ? `：${detail}` : ''}。请重新发起登录。`;
+  if (code === 'CONNECTION_FAILED') return detail ? `无法连接 Google / Colab，请检查网络或代理设置（${detail}）。` : '无法连接 Colab，请检查网络或代理设置。';
+  if (code === 'BRIDGE_FAILED') return `Colab 桥接组件执行失败${detail ? `：${detail}` : ''}。请检查 uv 环境、代理设置或抽屉日志。`;
   if (code === 'BRIDGE_TIMEOUT') return '等待 Colab 响应超时。';
   if (code === 'CELL_FAILED' && lastCellError) return `Colab cell failed: ${redactSecrets(lastCellError).slice(0, 180)}`;
   if (code === 'STOP_FIRST') return '请先停止当前 Colab 实例，再切换账号或运行设置。';
@@ -36,6 +45,15 @@ function formatColabError(code: string, status: number, detail: string, accelera
     return `Colab 返回了非预期的响应${status ? `（HTTP ${status}）` : ''}${detail ? `：${detail}。` : '。'}请检查代理设置或稍后重试。`;
   }
   if (code === 'REQUEST_FAILED') {
+    if (accelerator === undefined) {
+      if (status === 502 || status === 503 || status === 504) {
+        return `Google / Colab 服务暂时不可用（HTTP ${status}）${detail ? `：${detail}` : ''}，请稍后重试或检查代理设置。`;
+      }
+      if (status === 400) return `Google / Colab 拒绝了请求（HTTP 400）${detail ? `：${detail}` : ''}。`;
+      if (status === 401 || status === 403) return `Google / Colab 拒绝访问（HTTP ${status}）${detail ? `：${detail}` : '：请检查账号授权、代理出口或重新登录 Google。'}`;
+      if (status === 429) return 'Google / Colab 请求过于频繁（HTTP 429），请稍等片刻后重试。';
+      return `Google / Colab 请求失败${status ? `（HTTP ${status}）` : ''}${detail ? `：${detail}` : '。'}`;
+    }
     const gpu = accelerator === 'NONE' ? 'CPU' : accelerator;
     if (status === 502 || status === 503 || status === 504) {
       const suffix = detail && !/\bError 50[234]\b/i.test(detail) ? `（${detail}）` : '';
@@ -47,6 +65,13 @@ function formatColabError(code: string, status: number, detail: string, accelera
     return `Colab 请求失败${status ? `（HTTP ${status}）` : ''}${detail ? `：${detail}` : '。'}`;
   }
   return `Colab: ${code.replaceAll('_', ' ').toLowerCase()}.`;
+}
+
+export function formatColabToolError(error: unknown): string {
+  const code = error instanceof ColabError ? error.code : 'COLAB_FAILED';
+  const status = error instanceof ColabError && error.status ? error.status : 0;
+  const detail = error instanceof ColabError && error.detail ? redactSecrets(error.detail).trim().slice(0, 160) : '';
+  return bridgeMessage(code) ?? formatColabError(code, status, detail);
 }
 
 export type { DirectBackend } from './protocol.js';
@@ -118,13 +143,15 @@ type Runtime = {
 
 export class ColabRuntimeManager extends ColabLogin {
   private runtimes = new Map<string, Runtime>();
+  private loginLogs = new Map<string, string[]>();
+  private loginErrors = new Map<string, ColabActionableError>();
   private tails = new Map<string, Promise<unknown>>();
   private acquisitionGen = new Map<string, number>();
   private requestOrder: Promise<unknown> = Promise.resolve();
   private releasing = new Set<string>();
   private stopping = new Set<string>();
   private lifetime = new AbortController();
-  private preparing = false;
+  private preparingGen = 0;
   private readonly renewMs: number;
   private readonly keepAliveMs: number;
   private readonly retryDelaysMs: number[];
@@ -137,15 +164,73 @@ export class ColabRuntimeManager extends ColabLogin {
     this.retryDelaysMs = reconnect.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.assignPolicy = { ...DEFAULT_ASSIGN_POLICY, ...assignPolicy };
   }
+  private isAuthRuntimeError(runtime?: Runtime) {
+    return Boolean(runtime && !runtime.vm && !this.tails.has(runtime.id) && runtime.phase === 'error' && runtime.error?.code === 'LOGIN_REQUIRED');
+  }
+  private appendLog(backendId: string, line: string) {
+    const text = redactSecrets(line).slice(0, 240);
+    const runtime = this.runtimes.get(backendId);
+    if (runtime) {
+      runtime.logs.push(text);
+      if (runtime.logs.length > 200) runtime.logs.shift();
+      return;
+    }
+    const entries = this.loginLogs.get(backendId) ?? [];
+    entries.push(text);
+    if (entries.length > 200) entries.shift();
+    this.loginLogs.set(backendId, entries);
+  }
+  protected override async onLoginSuccess(backendId: string | undefined, gen: number) {
+    if (!backendId || !this.isCurrentLoginGen(gen)) return;
+    this.loginErrors.delete(backendId);
+    this.appendLog(backendId, 'login: ok');
+    const runtime = this.runtimes.get(backendId);
+    if (runtime && this.isAuthRuntimeError(runtime)) {
+      runtime.error = undefined;
+      try {
+        await this.phase(runtime, 'idle');
+      } catch {
+        runtime.phase = 'idle';
+        this.appendLog(backendId, 'login: status_sync_failed');
+      }
+    } else if (runtime && runtime.phase === 'idle') {
+      runtime.error = undefined;
+    }
+  }
+  protected override onLoginFailure(backendId: string | undefined, error: unknown, source: 'begin' | 'loopback' | 'manual', gen: number) {
+    if (!this.isCurrentLoginGen(gen)) return;
+    const key = backendId ?? 'colab_direct';
+    const code = error instanceof ColabError ? error.code : 'COLAB_FAILED';
+    const status = error instanceof ColabError && error.status ? error.status : 0;
+    const detail = error instanceof ColabError && error.detail ? redactSecrets(error.detail).trim().slice(0, 160) : '';
+    this.appendLog(key, `login (${source}): ${code}${status ? ` (HTTP ${status})` : ''}${detail ? ` — ${detail}` : ''}`);
+    this.loginErrors.set(key, { code, message: formatColabError(code, status, detail) });
+  }
   override async beginLogin(includeDrive = true, backendId?: string) {
-    const backend = await this.backend(backendId);
-    if (this.preparing) throw new ColabError('LOGIN_BUSY');
-    this.preparing = !this.bridge.warmed;
-    try { return await super.beginLogin(includeDrive, backend.proxy_url); }
-    finally { this.preparing = false; }
+    if (this.preparingGen !== 0) throw new ColabError('LOGIN_BUSY');
+    const gen = this.nextLoginGen();
+    if (!this.bridge.warmed) this.preparingGen = gen;
+    let targetBackendId: string | undefined;
+    try {
+      const backend = await this.backend(backendId);
+      targetBackendId = backend.id;
+      if (!this.isCurrentLoginGen(gen)) throw new ColabError('LOGIN_EXPIRED');
+      this.loginErrors.delete(backend.id);
+      return await super.beginLogin(includeDrive, backend.proxy_url, backend.id, gen);
+    } catch (error) {
+      if (targetBackendId && this.isCurrentLoginGen(gen)) this.onLoginFailure(targetBackendId, error, 'begin', gen);
+      throw error;
+    } finally { if (this.preparingGen === gen) this.preparingGen = 0; }
   }
   override async completeLogin(input: string, backendId?: string) {
-    return super.completeLogin(input, (await this.backend(backendId)).proxy_url);
+    if (backendId !== undefined) {
+      const backend = await this.backend(backendId);
+      return super.completeLogin(input, undefined, backend.id);
+    }
+    const pendingId = this.pendingLoginBackendId;
+    if (pendingId !== undefined) return super.completeLogin(input, undefined, pendingId);
+    const backend = await this.backend();
+    return super.completeLogin(input, backend.proxy_url, backend.id);
   }
   async saveRcloneConfig(value: string) {
     await this.secrets.update(data => { data.rclone_config = value.trim() ? value : undefined; });
@@ -187,13 +272,17 @@ export class ColabRuntimeManager extends ColabLogin {
     const data = await this.secrets.read();
     const uv = await this.bridge.checkUv();
     const phase = runtime?.phase ?? 'idle';
-    return { backendId: backend.id, phase: this.authorizing && phase === 'idle' ? 'authorizing' : phase,
-      logs: [...(runtime?.logs ?? [])], accounts: Object.keys(data.accounts),
+    const authorizing = this.isAuthorizing(backend.id);
+    const loginError = this.loginErrors.get(backend.id);
+    const effectivePhase: ColabPhase = authorizing && (phase === 'idle' || this.isAuthRuntimeError(runtime)) ? 'authorizing' : phase;
+    const actionableError = loginError ?? (authorizing && this.isAuthRuntimeError(runtime) ? undefined : runtime?.error);
+    return { backendId: backend.id, phase: effectivePhase,
+      logs: [...(runtime?.logs ?? this.loginLogs.get(backend.id) ?? [])], accounts: Object.keys(data.accounts),
       active_account: runtime?.vm || runtime?.assignProgress ? runtime.api?.email : data.active_account,
       uv_available: uv.available, uv_install_command: uv.available ? undefined : uv.installCommand,
-      bridge_preparing: this.preparing, has_rclone_config: Boolean(data.rclone_config),
+      bridge_preparing: this.preparingGen !== 0, has_rclone_config: Boolean(data.rclone_config),
       endpoint: this.activeEndpoints([backend])[backend.id], consent_url: phase === 'needs_drive_consent' ? runtime?.consent : undefined,
-      actionable_error: runtime?.error, runtime: runtime?.vm ? `Colab ${runtime.config.accelerator}` : undefined,
+      actionable_error: actionableError, runtime: runtime?.vm ? `Colab ${runtime.config.accelerator}` : undefined,
       assign_progress: runtime?.assignProgress && {
         ...runtime.assignProgress,
         ...(runtime.assignStartedAt !== undefined && { elapsed_sec: Math.floor((performance.now() - runtime.assignStartedAt) / 1000) }),
@@ -250,7 +339,11 @@ export class ColabRuntimeManager extends ColabLogin {
       this.lifetime.signal.throwIfAborted();
       const backend = await this.backend(key);
       if (generation !== undefined && this.acquisitionGen.get(key) !== generation) return this.state(key);
-      const runtime: Runtime = this.runtimes.get(backend.id) ?? { id: backend.id, base: backend, config: backend, phase: 'idle', logs: [] };
+      const runtime: Runtime = this.runtimes.get(backend.id) ?? {
+        id: backend.id, base: backend, config: backend, phase: 'idle', logs: this.loginLogs.get(backend.id) ?? [],
+      };
+      this.loginLogs.delete(backend.id);
+      this.loginErrors.delete(runtime.id);
       this.runtimes.set(runtime.id, runtime);
       runtime.error = undefined;
       try { await work(runtime, backend); }

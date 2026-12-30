@@ -28,9 +28,11 @@ export function redactSecrets(text: string) {
     text = text.replace(/(?:%[\da-f]{2})+/gi, encoded => Buffer.from(encoded.replaceAll('%', ''), 'hex').toString());
   }
   for (const secret of registered) text = text.replaceAll(secret, '[redacted]');
-  return text.replace(/unauthorized[_-]?redirect[_-]?uri.*/gi, '[redacted]')
+  return text.replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[redacted]@')
+    .replace(/unauthorized[_-]?redirect[_-]?uri.*/gi, '[redacted]')
+    .replace(/(?<![A-Za-z0-9_-])(?:ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+|GOCSPX-[A-Za-z0-9._-]+|\d{6,}-[\w-]+\.apps\.googleusercontent\.com)/g, '[redacted]')
     .replace(/bearer[\s+]+[^\s"',;]+/gi, '[redacted]')
-    .replace(/\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf(?:[_-]?token)?|nbh|token|code_verifier|code|state)\b["'\s+]*[:=][\s+]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}]+)/gi, '[redacted]')
+    .replace(/\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|client[_-]?id|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf(?:[_-]?token)?|nbh|token|code_verifier|code|state)\b["'\s+]*[:=][\s+]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}]+)/gi, '[redacted]')
     .replace(/[^\s"'<>@]+@[^\s"'<>@]+/g, '[redacted]');
 }
 
@@ -89,7 +91,10 @@ export class ColabSecretStore {
         json = JSON.stringify({ dpapi: encrypted.toString('base64') });
       }
       await writeAtomic(this.path, json, 0o600);
-    } catch { throw new Error('Cannot update protected Colab secrets.'); }
+    } catch (error) {
+      if (error instanceof Error && error.name === 'ColabError') throw error;
+      throw new Error('Cannot update protected Colab secrets.');
+    }
     finally { await lock.close(); await rm(path, { force: true }); }
   }
 }

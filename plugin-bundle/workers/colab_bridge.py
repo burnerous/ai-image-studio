@@ -14,6 +14,11 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 ASSIGN_BACKOFFS = (5, 10, 20)
+COLAB_SCOPE = 'https://www.googleapis.com/auth/colaboratory'
+EMAIL_SCOPE = 'https://www.googleapis.com/auth/userinfo.email'
+_PROTECTED = set()
+_NETWORK_ERROR_NAMES = frozenset({'RequestException', 'ProxyError', 'SSLError', 'ConnectionError', 'Timeout', 'ConnectTimeout', 'ReadTimeout', 'TransportError'})
+_OAUTH_ERROR_NAMES = frozenset({'OAuth2Error', 'RefreshError'})
 
 
 class Failure(Exception):
@@ -26,6 +31,49 @@ class Failure(Exception):
         if isinstance(detail, str) and detail.strip():
             self.result['detail'] = detail.strip()
         self.status = status
+
+
+_SECRET_KEYS = ('code', 'code_verifier', 'state', 'access_token', 'refresh_token', 'xsrf_token', 'nbh')
+
+
+def register_secrets(*values):
+    for value in values:
+        if isinstance(value, str) and len(value) >= 8:
+            _PROTECTED.add(value)
+
+
+def sanitize_text(candidate):
+    if not isinstance(candidate, str):
+        return None
+    candidate = re.sub(r'\s+', ' ', candidate).strip()
+    if not candidate:
+        return None
+    for secret in sorted(_PROTECTED, key=len, reverse=True):
+        if secret in candidate:
+            candidate = candidate.replace(secret, '[redacted]')
+    for _ in range(3):
+        decoded = re.sub(
+            r'(?:%[0-9a-fA-F]{2})+',
+            lambda match: bytes.fromhex(match.group(0).replace('%', '')).decode('utf-8', errors='replace'),
+            candidate,
+        )
+        if decoded == candidate:
+            break
+        candidate = decoded
+    for secret in sorted(_PROTECTED, key=len, reverse=True):
+        if secret in candidate:
+            candidate = candidate.replace(secret, '[redacted]')
+    candidate = re.sub(r'(https?://)[^/\s@]+@', r'\1[redacted]@', candidate, flags=re.I)
+    candidate = re.sub(
+        r'(?<![A-Za-z0-9_-])(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|GOCSPX-[A-Za-z0-9._-]+|\d{6,}-[\w-]+\.apps\.googleusercontent\.com)',
+        '[redacted]',
+        candidate,
+    )
+    candidate = re.sub(r'bearer\s+[^\s"\',;]+', '[redacted]', candidate, flags=re.I)
+    candidate = re.sub(r'(?i)\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|client[_-]?id|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf(?:[_-]?token)?|nbh|token|key|code_verifier|code|state)\b["\'\s+]*[:=][\s+]*(?:"[^"]*"|\'[^\']*\'|[^\s"\',;}]+)', '[redacted]', candidate)
+    candidate = re.sub(r'https?://([^\s?#]+)\?[^\s#]*', r'https://\1', candidate)
+    candidate = re.sub(r'[^\s"\'<>@]+@[^\s"\'<>@]+', '[redacted]', candidate)
+    return candidate[:160].strip() or None
 
 
 def error_detail(data, text):
@@ -45,14 +93,97 @@ def error_detail(data, text):
     if not candidate and isinstance(text, str) and text.strip():
         title = re.search(r'<title[^>]*>(.*?)</title>', text, re.I | re.S)
         candidate = title.group(1) if title else re.sub(r'<[^>]+>', ' ', text)
-    if not candidate:
-        return None
-    candidate = re.sub(r'\s+', ' ', candidate).strip()
-    candidate = re.sub(r'bearer\s+[^\s"\',;]+', '[redacted]', candidate, flags=re.I)
-    candidate = re.sub(r'(?i)\b(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|xsrf(?:[_-]?token)?|nbh|token|key|code_verifier|code|state)\b["\'\s+]*[:=][\s+]*(?:"[^"]*"|\'[^\']*\'|[^\s"\',;}]+)', '[redacted]', candidate)
-    candidate = re.sub(r'https?://([^\s?#]+)\?[^\s#]*', r'https://\1', candidate)
-    candidate = re.sub(r'[^\s"\'<>@]+@[^\s"\'<>@]+', '[redacted]', candidate)
-    return candidate[:160].strip() or None
+    return sanitize_text(candidate)
+
+
+def _safe_oauth_code(exc):
+    err = getattr(exc, 'error', None)
+    if isinstance(err, str) and re.fullmatch(r'[a-z0-9_.-]{1,64}', err.strip(), re.I):
+        return err.strip()
+    for arg in getattr(exc, 'args', ()):
+        if isinstance(arg, dict):
+            nested = arg.get('error')
+            if isinstance(nested, str) and re.fullmatch(r'[a-z0-9_.-]{1,64}', nested.strip(), re.I):
+                return nested.strip()
+    return None
+
+
+def _network_cause_names(exc):
+    root_name = type(exc).__name__
+    seen = {id(exc)}
+    stack = []
+    for linked in (getattr(exc, '__cause__', None), getattr(exc, '__context__', None)):
+        if isinstance(linked, BaseException) and id(linked) not in seen:
+            stack.append((linked, 1))
+    for arg in getattr(exc, 'args', ()):
+        if isinstance(arg, BaseException) and id(arg) not in seen:
+            stack.append((arg, 1))
+    names = []
+    while stack and len(names) < 2:
+        current, depth = stack.pop(0)
+        if id(current) in seen or depth > 4:
+            continue
+        seen.add(id(current))
+        name = type(current).__name__
+        if name not in (root_name, 'Exception', 'BaseException') and name not in names:
+            names.append(name)
+        for linked in (getattr(current, '__cause__', None), getattr(current, '__context__', None)):
+            if isinstance(linked, BaseException) and id(linked) not in seen:
+                stack.append((linked, depth + 1))
+        for arg in getattr(current, 'args', ()):
+            if isinstance(arg, BaseException) and id(arg) not in seen:
+                stack.append((arg, depth + 1))
+    return names
+
+
+def exception_detail(exc, kind='other'):
+    cls = type(exc).__name__
+    if kind == 'oauth':
+        code = _safe_oauth_code(exc)
+        return (f'{cls}: {code}' if code else cls)[:160]
+    if kind == 'network':
+        causes = _network_cause_names(exc)
+        return (f"{cls} ({', '.join(causes)})" if causes else cls)[:160]
+    return cls[:160]
+
+
+def _is_instance_safe(error, module_name, attr_path):
+    with suppress(Exception):
+        target = sys.modules.get(module_name)
+        if target is None:
+            return False
+        for attr in attr_path:
+            target = getattr(target, attr)
+        return isinstance(target, type) and issubclass(target, BaseException) and isinstance(error, target)
+    return False
+
+
+def classify_auth_error(error):
+    mro_names = {cls.__name__ for cls in type(error).__mro__}
+    if _is_instance_safe(error, 'requests.exceptions', ('RequestException',)) or _is_instance_safe(error, 'requests', ('exceptions', 'RequestException')) or (mro_names & _NETWORK_ERROR_NAMES):
+        return Failure('CONNECTION_FAILED', detail=exception_detail(error, 'network'))
+    if _is_instance_safe(error, 'oauthlib.oauth2', ('OAuth2Error',)) or _is_instance_safe(error, 'google.auth.exceptions', ('RefreshError',)) or (mro_names & _OAUTH_ERROR_NAMES):
+        raw_status = getattr(error, 'status_code', 0)
+        status = raw_status if isinstance(raw_status, int) else 0
+        return Failure('OAUTH_ERROR', status, detail=exception_detail(error, 'oauth'))
+    return Failure('BRIDGE_FAILED', detail=exception_detail(error, 'other'))
+
+
+def parse_granted_scopes(token, requested):
+    if 'scope' not in token:
+        return list(requested), False
+    raw = token['scope']
+    if isinstance(raw, str):
+        items = [item for item in raw.split() if item]
+    elif isinstance(raw, (list, tuple, set)):
+        if not all(isinstance(item, str) for item in raw):
+            raise Failure('INVALID_RESPONSE', detail='malformed scope')
+        items = [item.strip() for item in raw if item.strip()]
+    else:
+        raise Failure('INVALID_RESPONSE', detail='malformed scope')
+    if not items:
+        raise Failure('MISSING_REQUIRED_SCOPE', detail='empty scope')
+    return items, True
 
 
 def consent_url(data):
@@ -246,6 +377,7 @@ def execute(command, payload):
     res = importlib.resources.files('colab_cli').joinpath('oauth_config.json')
     client_config = json.loads(res.read_text(encoding='utf-8'))
     installed = client_config['installed']
+    register_secrets(installed.get('client_id'), installed.get('client_secret'))
     if command == 'check-env':
         return {'version': importlib.metadata.version('google-colab-cli')}
     scopes = list(PUBLIC_SCOPES)
@@ -264,16 +396,38 @@ def execute(command, payload):
                     code_challenge=challenge, code_challenge_method='S256', **({'token_usage': 'remote'} if remote else {}))
                 return dict(auth_url=url, redirect_uri=flow.redirect_uri, scopes=scopes)
             flow.code_verifier = verifier
-            token = flow.fetch_token(code=payload['code'])
+            flow.oauth2session.scope = None
+            try:
+                token = flow.fetch_token(code=payload['code'])
+            except Exception as error:
+                raise classify_auth_error(error) from None
+            granted_scopes, explicit_scope = parse_granted_scopes(token, scopes)
+            flow.oauth2session.scope = granted_scopes
+            register_secrets(token.get('access_token'), token.get('refresh_token'))
+            if explicit_scope:
+                granted_set = set(granted_scopes)
+                missing = []
+                if COLAB_SCOPE in scopes and COLAB_SCOPE not in granted_set:
+                    missing.append('colaboratory')
+                if (EMAIL_SCOPE in scopes or 'email' in scopes) and not ({EMAIL_SCOPE, 'email'} & granted_set):
+                    missing.append('userinfo.email')
+                if missing:
+                    raise Failure('MISSING_REQUIRED_SCOPE', detail='missing: ' + ', '.join(missing))
             user = request(session, 'https://openidconnect.googleapis.com/v1/userinfo', method='GET',
                            headers={'Authorization': 'Bearer ' + token['access_token']})
-            return dict(email=user['email'], access_token=token['access_token'], refresh_token=token.get('refresh_token'),
-                        expires_in=int(token.get('expires_in', 3600)), scopes=scopes)
+            email = user.get('email')
+            if not isinstance(email, str) or not email.strip():
+                raise Failure('MISSING_REQUIRED_SCOPE', detail='missing: userinfo.email')
+            return dict(email=email.strip(), access_token=token['access_token'], refresh_token=token.get('refresh_token'),
+                        expires_in=int(token.get('expires_in', 3600)), scopes=granted_scopes)
         if command == 'refresh-token':
             refresh = payload['refresh_token']
             creds = Credentials(token=None, refresh_token=refresh, scopes=payload.get('scopes'),
                                 **{key: installed[key] for key in ('client_id', 'client_secret', 'token_uri')})
-            creds.refresh(Request(session=session))
+            try:
+                creds.refresh(Request(session=session))
+            except Exception as error:
+                raise classify_auth_error(error) from None
             now = datetime.now(timezone.utc)
             remaining = int((creds.expiry.replace(tzinfo=timezone.utc) - now).total_seconds()) if creds.expiry else 3600
             return dict(access_token=creds.token, refresh_token=creds.refresh_token or refresh, expires_in=remaining)
@@ -301,6 +455,7 @@ def execute(command, payload):
 
 
 def main():
+    _PROTECTED.clear()
     previous = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -311,12 +466,14 @@ def main():
             payload = json.loads(raw or '{}')
             if not isinstance(payload, dict):
                 raise Failure('INVALID_INPUT')
+            register_secrets(*(payload.get(key) for key in _SECRET_KEYS))
             output = json.dumps(dict(ok=True, data=execute(sys.argv[1], payload)), allow_nan=False)
         except Failure as error:
             output = json.dumps(error.result)
-        except Exception:
-            output = json.dumps(dict(ok=False, code='BRIDGE_FAILED', status=0))
+        except Exception as error:
+            output = json.dumps(dict(ok=False, code='BRIDGE_FAILED', status=0, detail=exception_detail(error)))
         finally:
+            _PROTECTED.clear()
             logging.disable(previous)
     print(output)
 

@@ -18,7 +18,7 @@ import { buildClonedComfyWorkflow, expandTemplateWorkflow } from './canvas/templ
 import { listPresetPacks, mergePresetPack } from './presets-pack.js';
 import { fitInventoryToBudget, mergeWithPreviousInventory, preflightComfyBackend } from './preflight.js';
 import { probeHttpBackend } from './probe.js';
-import { bridgeMessage, ColabRuntimeManager } from './colab/manager.js';
+import { ColabRuntimeManager, formatColabToolError } from './colab/manager.js';
 import type { ColabBridge } from './colab/bridge-cli.js';
 import { ColabError } from './colab/protocol.js';
 import { assertActiveBackend, hasFileError, resolveDataDir, sameBackendEndpoint, StudioStore } from './registry.js';
@@ -211,7 +211,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   const monitor = new ComfyMonitorManager({ fetchImpl: options.fetchImpl, webSocketFactory: options.webSocketFactory });
   const runner = new CanvasRunManager(monitor, options.fetchImpl);
   const thumbnails = new ThumbnailService(store.dataDir);
-  const server = new McpServer({ name: 'ai-image-studio', version: '1.0.0' });
+  const server = new McpServer({ name: 'ai-image-studio', version: '1.0.1' });
   const colab = new ColabRuntimeManager(store, options.fetchImpl, undefined, options.colabBridge);
   const colabInventories = new Map<string, { endpoint: string; inventory: BackendInventory }>();
   const liveRemoteInventory = (registry: Registry, inventory: RemoteInventory) =>
@@ -273,7 +273,7 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
       } catch (error) {
         if (name.startsWith('studio_colab_')) {
           const code = error instanceof ColabError ? error.code : 'COLAB_FAILED';
-          return errorResult(new StudioError(code, bridgeMessage(code) ?? `Colab: ${code}`));
+          return errorResult(new StudioError(code, formatColabToolError(error)));
         }
         return errorResult(error);
       }

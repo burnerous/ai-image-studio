@@ -287,3 +287,156 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(call.kwargs['headers']['Authorization'], 'Bearer access')
             self.assertEqual(call.kwargs['params'], {'authuser': '0'})
             self.assertFalse(call.kwargs['allow_redirects'])
+
+    def test_exchange_clears_scope_and_persists_granted_scopes(self):
+        colab_scope = 'https://www.googleapis.com/auth/colaboratory'
+        email_scope = 'https://www.googleapis.com/auth/userinfo.email'
+        extra_scope = 'https://www.googleapis.com/auth/accounts.reauth'
+        self.auth.PUBLIC_SCOPES = ['openid', email_scope, colab_scope, drive]
+        self.request.return_value = response({'email': 'test@example.org'})
+
+        def fetch_list(**kwargs):
+            self.assertIsNone(self.flow.oauth2session.scope)
+            return dict(access_token='access', refresh_token='refresh', expires_in=3600,
+                        scope=['openid', email_scope, colab_scope, extra_scope])
+
+        self.flow.oauth2session.scope = list(self.auth.PUBLIC_SCOPES)
+        self.flow.fetch_token.side_effect = fetch_list
+        result = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['data']['scopes'], ['openid', email_scope, colab_scope, extra_scope])
+        self.assertEqual(self.flow.oauth2session.scope, ['openid', email_scope, colab_scope, extra_scope])
+
+        def fetch_str(**kwargs):
+            self.assertIsNone(self.flow.oauth2session.scope)
+            return dict(access_token='access', refresh_token='refresh', expires_in=3600,
+                        scope=f'openid {email_scope} {colab_scope}')
+
+        self.flow.oauth2session.scope = list(self.auth.PUBLIC_SCOPES)
+        self.flow.fetch_token.side_effect = fetch_str
+        result_str = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertTrue(result_str['ok'])
+        self.assertEqual(result_str['data']['scopes'], ['openid', email_scope, colab_scope])
+
+    def test_exchange_requires_colab_and_email_scopes(self):
+        colab_scope = 'https://www.googleapis.com/auth/colaboratory'
+        email_scope = 'https://www.googleapis.com/auth/userinfo.email'
+        self.auth.PUBLIC_SCOPES = ['openid', email_scope, colab_scope, drive]
+        self.flow.fetch_token.return_value = dict(access_token='access', refresh_token='refresh', expires_in=3600,
+                                                  scope=['openid', email_scope])
+        missing_colab = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertEqual(missing_colab, dict(ok=False, code='MISSING_REQUIRED_SCOPE', status=0, detail='missing: colaboratory'))
+
+        self.flow.fetch_token.return_value = dict(access_token='access', refresh_token='refresh', expires_in=3600,
+                                                  scope=['openid', email_scope, colab_scope])
+        self.request.return_value = response({})
+        missing_email = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertEqual(missing_email, dict(ok=False, code='MISSING_REQUIRED_SCOPE', status=0, detail='missing: userinfo.email'))
+
+    def test_exchange_handles_omitted_empty_malformed_and_short_email_scopes(self):
+        colab_scope = 'https://www.googleapis.com/auth/colaboratory'
+        email_scope = 'https://www.googleapis.com/auth/userinfo.email'
+        self.auth.PUBLIC_SCOPES = ['openid', email_scope, colab_scope, drive]
+        self.request.return_value = response({'email': 'test@example.org'})
+
+        # Omitted scope falls back to requested scopes (RFC 6749).
+        self.flow.fetch_token.return_value = dict(access_token='access', refresh_token='refresh', expires_in=3600)
+        omitted = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertTrue(omitted['ok'])
+        self.assertEqual(omitted['data']['scopes'], self.auth.PUBLIC_SCOPES)
+
+        # Explicit empty or whitespace-only scope must fail instead of falling back.
+        for empty in ('', '   ', []):
+            self.flow.fetch_token.return_value = dict(access_token='access', refresh_token='refresh', expires_in=3600, scope=empty)
+            res = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+            self.assertEqual(res, dict(ok=False, code='MISSING_REQUIRED_SCOPE', status=0, detail='empty scope'))
+
+        # Malformed scope entries must fail with INVALID_RESPONSE.
+        for bad in (None, [None, 123], 42, {'a': 1}):
+            self.flow.fetch_token.return_value = dict(access_token='access', refresh_token='refresh', expires_in=3600, scope=bad)
+            res = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+            self.assertEqual(res, dict(ok=False, code='INVALID_RESPONSE', status=0, detail='malformed scope'))
+
+        # Short 'email' in requested scopes is also enforced.
+        self.auth.PUBLIC_SCOPES = ['email', drive]
+        self.flow.fetch_token.return_value = dict(access_token='access', refresh_token='refresh', expires_in=3600, scope=[drive])
+        missing_short_email = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertEqual(missing_short_email, dict(ok=False, code='MISSING_REQUIRED_SCOPE', status=0, detail='missing: userinfo.email'))
+
+    def test_sanitize_text_redacts_client_id_google_tokens_and_lowercase_encoding(self):
+        bridge._PROTECTED.clear()
+        bridge.register_secrets('private/secret-val')
+        try:
+            raw = (
+                'client_id=123456-abc.apps.googleusercontent.com '
+                'ya29.partial-token 1//refresh-part GOCSPX-secretpart '
+                'private%2fsecret-val user@example.org'
+            )
+            cleaned = bridge.sanitize_text(raw)
+            self.assertIsNotNone(cleaned)
+            self.assertNotRegex(
+                cleaned,
+                r'123456-abc|ya29\.|1//refresh|GOCSPX-|private|secret-val|user@example\.org',
+            )
+        finally:
+            bridge._PROTECTED.clear()
+
+    def test_auth_errors_are_classified_and_redacted(self):
+        class RequestException(Exception):
+            pass
+
+        class ProxyError(RequestException):
+            pass
+
+        class OAuth2Error(Exception):
+            error = 'invalid_grant'
+            description = 'denied for user@example.org abc123 private-refresh-prefix https://proxyuser:proxypass@127.0.0.1:7890?code=private-code'
+            status_code = 400
+
+        class RefreshError(Exception):
+            pass
+
+        inner = ConnectionRefusedError('abc123 client_id=123456-abc.apps.googleusercontent.com private%2fsecret')
+        net_exc = ProxyError('HTTPSConnectionPool via https://proxyuser:proxypass@127.0.0.1:7890 abc123 ya29.secret')
+        net_exc.__cause__ = inner
+        self.flow.fetch_token.side_effect = net_exc
+        net_err = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertEqual(net_err, dict(ok=False, code='CONNECTION_FAILED', status=0, detail='ProxyError (ConnectionRefusedError)'))
+
+        self.flow.fetch_token.side_effect = OAuth2Error()
+        oauth_err = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote, code_verifier='private-verifier'))
+        self.assertEqual(oauth_err, dict(ok=False, code='OAUTH_ERROR', status=400, detail='OAuth2Error: invalid_grant'))
+
+        creds = self.credentials.return_value
+        creds.refresh.side_effect = RefreshError('private-refresh expired for user@example.org abc123', {'error': 'invalid_grant'})
+        refresh_err = self.invoke('refresh-token', dict(refresh_token='private-refresh', scopes=['email']))
+        self.assertEqual(refresh_err, dict(ok=False, code='OAUTH_ERROR', status=0, detail='RefreshError: invalid_grant'))
+
+        creds.refresh.side_effect = RefreshError('private-refresh unlabeled-secret')
+        refresh_plain = self.invoke('refresh-token', dict(refresh_token='private-refresh', scopes=['email']))
+        self.assertEqual(refresh_plain, dict(ok=False, code='OAUTH_ERROR', status=0, detail='RefreshError'))
+
+        creds.refresh.side_effect = RequestException('proxy timeout https://proxyuser:proxypass@127.0.0.1:7890 abc123')
+        refresh_net = self.invoke('refresh-token', dict(refresh_token='private-refresh', scopes=['email']))
+        self.assertEqual(refresh_net, dict(ok=False, code='CONNECTION_FAILED', status=0, detail='RequestException'))
+
+    def test_unhandled_exception_returns_redacted_bridge_failed_detail(self):
+        self.factory.side_effect = RuntimeError(
+            'boom fake-identity fake-secret private-code private-verifier private-access private-refresh abc123 '
+            'client_id=123456-abc.apps.googleusercontent.com https://proxyuser:proxypass@127.0.0.1:7890 user@example.org'
+        )
+        result = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote,
+                                                   code_verifier='private-verifier',
+                                                   access_token='private-access',
+                                                   refresh_token='private-refresh'))
+        self.assertEqual(result, dict(ok=False, code='BRIDGE_FAILED', status=0, detail='RuntimeError'))
+
+        self.factory.side_effect = None
+        self.resource.return_value.joinpath.return_value.read_text.side_effect = RuntimeError(
+            'early private-code abc123 private%2fsecret'
+        )
+        early = self.invoke('exchange-code', dict(code='private-code', redirect_uri=remote,
+                                                  code_verifier='private-verifier',
+                                                  access_token='private-access',
+                                                  refresh_token='private-refresh'))
+        self.assertEqual(early, dict(ok=False, code='BRIDGE_FAILED', status=0, detail='RuntimeError'))

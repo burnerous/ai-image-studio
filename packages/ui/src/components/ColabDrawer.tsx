@@ -89,6 +89,8 @@ export function ColabDrawer({ backend, state, call, copy, openExternalLink, save
   return <Dialog drawer title="Colab 运行抽屉" closing={closing} onClose={onClose}>
     <div className="colab-drawer">
       {message && <div className="notice warning" role="status">{message}</div>}
+      {state.actionable_error && state.actionable_error.message !== message &&
+        <div className="notice error" role="alert">{state.actionable_error.message}</div>}
       {state.phase === 'waiting_web_runtime' && <WebRuntimeGuide {...{ openExternalLink, copy }} elapsed={state.assign_progress?.elapsed_sec} />}
       <section>
         <h3>Google 账号与登录</h3>

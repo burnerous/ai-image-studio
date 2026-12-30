@@ -1399,3 +1399,319 @@ it('keeps secrets out of MCP responses and exposes only the ready bridge to the 
     expect(mock.calls).not.toContain('assign');
   } finally { await connection.close(); await server.close(); }
 }, 30000);
+
+it('records sanitized loopback and manual login failures without losing phase=idle', async () => {
+  let failMode: 'scope' | 'oauth' | 'missing_refresh' | 'ok' = 'scope';
+  const bridge = mockBridge(async (command, payload) => {
+    if (command === 'auth-url') {
+      return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+    }
+    if (failMode === 'scope') {
+      throw new ColabError('BRIDGE_FAILED', 0, undefined, undefined, 'Warning: Scope has changed for user@example.org token=private-tok');
+    }
+    if (failMode === 'missing_refresh') {
+      return { email, access_token: 'private-acc', expires_in: 3600, scopes: ['email'] };
+    }
+    return { email, access_token: 'private-acc', refresh_token: 'private-ref', expires_in: 3600, scopes: ['email'] };
+  });
+  const manager = managerFor(bridge, mockStore());
+
+  const first = await manager.beginLogin();
+  const state1 = new URL(first.auth_url).searchParams.get('state')!;
+  expect((await fetch(`${first.redirect_uri}?code=secret-auth-code&state=${state1}`)).status).toBe(400);
+  const afterLoopback = await manager.state();
+  expect(afterLoopback.phase).toBe('idle');
+  expect(afterLoopback.logs.some(line => line.includes('login (loopback): BRIDGE_FAILED') && line.includes('Warning: Scope has changed'))).toBe(true);
+  expect(afterLoopback.actionable_error?.code).toBe('BRIDGE_FAILED');
+  expect(afterLoopback.actionable_error?.message).toContain('Colab 桥接组件执行失败');
+  expect(afterLoopback.actionable_error?.retry_with_gpus).toBeUndefined();
+  expect(JSON.stringify(afterLoopback)).not.toMatch(/user@example\.org|private-tok|secret-auth-code/);
+
+  const second = await manager.beginLogin();
+  expect((await manager.state()).actionable_error).toBeUndefined();
+  const state2 = new URL(second.auth_url).searchParams.get('state')!;
+  expect((await fetch(`${second.redirect_uri}?error=access_denied&error_description=cancelled&state=${state2}`)).status).toBe(400);
+  const afterDeny = await manager.state();
+  expect(afterDeny.phase).toBe('idle');
+  expect(afterDeny.logs.some(line => line.includes('login (loopback): OAUTH_ERROR') && line.includes('access_denied'))).toBe(true);
+  expect(afterDeny.actionable_error?.code).toBe('OAUTH_ERROR');
+  expect(afterDeny.actionable_error?.message).toContain('access_denied');
+  await expect(manager.completeLogin('after-denial-code')).rejects.toThrow('LOGIN_EXPIRED');
+
+  failMode = 'missing_refresh';
+  await manager.beginLogin();
+  await expect(manager.completeLogin('manual-secret-code')).rejects.toThrow('MISSING_REFRESH_TOKEN');
+  const afterMissingRefresh = await manager.state();
+  expect(afterMissingRefresh.logs.some(line => line.includes('login (manual): MISSING_REFRESH_TOKEN'))).toBe(true);
+  expect(afterMissingRefresh.actionable_error?.code).toBe('MISSING_REFRESH_TOKEN');
+
+  failMode = 'ok';
+  await manager.beginLogin();
+  await manager.completeLogin('manual-ok-code');
+  const afterOk = await manager.state();
+  expect(afterOk.actionable_error).toBeUndefined();
+  expect(afterOk.logs.at(-1)).toBe('login: ok');
+});
+
+it('binds pending login to its originating backend and proxy and scopes authorizing per backend', async () => {
+  const store = new StudioStore(temp());
+  const backendB = backendSchema.parse({
+    type: 'colab_direct', id: 'colab_b', name: 'Colab B', proxy_url: 'http://127.0.0.1:9999',
+  }) as DirectBackend;
+  await store.updateRegistry(registry => {
+    const first = registry.backends.find((item): item is DirectBackend => item.id === config.id);
+    if (first) first.proxy_url = 'http://127.0.0.1:7890';
+    registry.backends.push(backendB);
+  });
+  const exchangeProxies: (string | undefined)[] = [];
+  const bridge = mockBridge(async (command, payload, options) => {
+    if (command === 'auth-url') {
+      return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+    }
+    exchangeProxies.push(options?.proxyUrl);
+    return { email, access_token: 'acc-a', refresh_token: 'ref-a', expires_in: 3600, scopes: ['email'] };
+  });
+  const manager = new ColabRuntimeManager(store, fetch, mockStore(), bridge);
+  cleanup.push(() => manager.dispose());
+
+  await manager.beginLogin(true, config.id);
+  expect((await manager.state(config.id)).phase).toBe('authorizing');
+  expect((await manager.state('colab_b')).phase).toBe('idle');
+
+  await expect(manager.completeLogin('wrong-backend-code', 'colab_b')).rejects.toThrow('LOGIN_EXPIRED');
+  expect(exchangeProxies).toEqual([]);
+  expect((await manager.state('colab_b')).actionable_error).toBeUndefined();
+  expect((await manager.state(config.id)).actionable_error).toBeUndefined();
+  expect((await manager.state(config.id)).phase).toBe('authorizing');
+
+  await store.updateRegistry(registry => { registry.settings.active_backend_id = 'colab_b'; });
+  await manager.completeLogin('right-backend-code');
+  expect(exchangeProxies).toEqual(['http://127.0.0.1:7890']);
+  expect((await manager.state(config.id)).logs.at(-1)).toBe('login: ok');
+  expect((await manager.state('colab_b')).logs).toEqual([]);
+});
+
+it('recovers from a LOGIN_REQUIRED runtime error through beginLogin failure and success', async () => {
+  let failExchange = true;
+  const bridge = mockBridge(async (command, payload) => {
+    if (command === 'auth-url') return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+    if (failExchange) throw new ColabError('OAUTH_ERROR', 400, undefined, undefined, 'OAuth2Error: invalid_grant');
+    return { email, access_token: 'acc-rec', refresh_token: 'ref-rec', expires_in: 3600, scopes: ['email'] };
+  });
+  const manager = managerFor(bridge, mockStore());
+
+  const failedStart = await manager.start();
+  expect(failedStart.phase).toBe('error');
+  expect(failedStart.actionable_error?.code).toBe('LOGIN_REQUIRED');
+
+  await manager.beginLogin();
+  const during = await manager.state();
+  expect(during.phase).toBe('authorizing');
+  expect(during.actionable_error).toBeUndefined();
+
+  await expect(manager.completeLogin('bad-code')).rejects.toThrow('OAUTH_ERROR');
+  const afterFail = await manager.state();
+  expect(afterFail.actionable_error?.code).toBe('OAUTH_ERROR');
+
+  failExchange = false;
+  await manager.beginLogin();
+  await manager.completeLogin('good-code');
+  const afterSuccess = await manager.state();
+  expect(afterSuccess.phase).toBe('idle');
+  expect(afterSuccess.actionable_error).toBeUndefined();
+  expect(afterSuccess.accounts).toEqual([email]);
+});
+
+it('ignores stale beginLogin failures after a newer warmed login supersedes it', async () => {
+  let releaseFirst!: () => void;
+  let calls = 0;
+  const bridge: ColabBridge = {
+    warmed: true,
+    checkUv: async () => ({ available: true, installCommand: 'install' }),
+    run: (async (_command: string, payload: Record<string, unknown>) => {
+      const idx = ++calls;
+      if (idx === 1) await new Promise<void>(resolve => { releaseFirst = resolve; });
+      return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+    }) as ColabBridge['run'],
+  };
+  const manager = managerFor(bridge, mockStore());
+
+  const first = manager.beginLogin();
+  await vi.waitFor(() => expect(calls).toBe(1));
+  const second = await manager.beginLogin();
+  expect(second.auth_url).toBeTruthy();
+  releaseFirst();
+  await expect(first).rejects.toThrow('LOGIN_EXPIRED');
+  const snapshot = await manager.state();
+  expect(snapshot.phase).toBe('authorizing');
+  expect(snapshot.actionable_error).toBeUndefined();
+});
+
+it('preserves previous scopes when reauthorizing without a new refresh token', async () => {
+  const secrets = mockStore();
+  await secrets.update(data => {
+    data.accounts[email] = {
+      email,
+      scopes: ['openid', 'email', 'https://www.googleapis.com/auth/colaboratory'],
+      access_token: 'old-acc',
+      refresh_token: 'old-ref',
+      expires_at: 0,
+      updated_at: new Date().toISOString(),
+    };
+    data.active_account = email;
+  });
+  const bridge = mockBridge(async (command, payload) => {
+    if (command === 'auth-url') return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+    return { email, access_token: 'new-acc', expires_in: 3600, scopes: ['openid', 'email', 'https://www.googleapis.com/auth/colaboratory', 'extra.scope'] };
+  });
+  const manager = managerFor(bridge, secrets);
+  await manager.beginLogin();
+  await manager.completeLogin('reauth-code');
+  const stored = (await secrets.read()).accounts[email];
+  expect(stored.refresh_token).toBe('old-ref');
+  expect(stored.access_token).toBe('new-acc');
+  expect(stored.scopes).toEqual(['openid', 'email', 'https://www.googleapis.com/auth/colaboratory']);
+});
+
+it('surfaces SECRETS_WRITE_FAILED when DPAPI persistence throws during login', async () => {
+  const badSecrets = new ColabSecretStore(join(temp(), 'dpapi-fail'), 'win32', () => { throw new Error('DPAPI boom'); });
+  const bridge = mockBridge(async (command, payload) => {
+    if (command === 'auth-url') return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+    return { email, access_token: 'private-acc', refresh_token: 'private-ref', expires_in: 3600, scopes: ['email'] };
+  });
+  const manager = managerFor(bridge, badSecrets);
+  await manager.beginLogin();
+  await expect(manager.completeLogin('dpapi-code')).rejects.toThrow('SECRETS_WRITE_FAILED');
+  const snapshot = await manager.state();
+  expect(snapshot.actionable_error?.code).toBe('SECRETS_WRITE_FAILED');
+  expect(snapshot.actionable_error?.message).toContain('DPAPI');
+});
+
+it('scrubs client_id and Google token prefixes in redactSecrets and drops truncated stderr leading lines', async () => {
+  const raw = 'client_id=123456-abc.apps.googleusercontent.com ya29.part-token 1//part-ref GOCSPX-part-secret';
+  expect(redactSecrets(raw)).not.toMatch(/123456-abc|ya29\.|1\/\/part|GOCSPX-/);
+
+  const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  const child = vi.mocked(spawn);
+
+  child.mockImplementationOnce((_file, _args, options) => actual.spawn(process.execPath, ['-e', `
+    process.stderr.write('x'.repeat(9000) + 'partial-secret-fragment');
+    process.exit(2);
+  `], options));
+  const bridge = createUvColabBridge();
+  await expect(bridge.run('exchange-code', { code: 'private-code-value' })).rejects.toMatchObject({
+    code: 'BRIDGE_FAILED', detail: 'uv exit 2',
+  });
+
+  child.mockImplementationOnce((_file, _args, options) => actual.spawn(process.execPath, ['-e', `
+    process.stderr.write('x'.repeat(9000) + 'partial-secret-fragment\\nerror: real failure\\n');
+    process.exit(2);
+  `], options));
+  let caught: ColabError | undefined;
+  try { await bridge.run('exchange-code', { code: 'private-code-value' }); }
+  catch (error) { caught = error as ColabError; }
+  expect(caught?.code).toBe('BRIDGE_FAILED');
+  expect(caught?.detail).toBe('error: real failure');
+});
+
+it('captures redacted stderr tail when uv bridge exits non-zero', async () => {
+  const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  vi.mocked(spawn).mockImplementationOnce((_file, _args, options) => actual.spawn(process.execPath, ['-e', `
+    process.stderr.write('noise line\\n');
+    process.stderr.write('error: Failed to download via https://proxyuser:proxypass@127.0.0.1:7890 code=private-code-value\\n');
+    process.exit(2);
+  `], options));
+  const bridge = createUvColabBridge();
+  let caught: unknown;
+  try { await bridge.run('exchange-code', { code: 'private-code-value' }); }
+  catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(ColabError);
+  const err = caught as ColabError;
+  expect(err.code).toBe('BRIDGE_FAILED');
+  expect(err.detail).toContain('Failed to download via');
+  expect(err.detail).not.toMatch(/proxyuser|proxypass|private-code-value/);
+});
+
+it('formats HTTP 503 during auth without GPU allocation advice and formats studio_colab_complete_login errors', async () => {
+  const bridge = mockBridge(async command => {
+    if (command === 'auth-url') throw new ColabError('REQUEST_FAILED', 503, undefined, undefined, 'Service Unavailable');
+    throw new ColabError('BRIDGE_FAILED', 0, undefined, undefined, 'detail');
+  });
+  const server = await createStudioServer({ dataDir: temp(), colabBridge: bridge });
+  const connection = new Client({ name: 'colab-login-err-test', version: '1' });
+  const [left, right] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(right), connection.connect(left)]);
+  try {
+    const begin = await connection.callTool({ name: 'studio_colab_begin_login', arguments: {} });
+    expect(begin.isError).toBe(true);
+    const beginStructured = begin.structuredContent as { error?: { code?: string; message?: string } };
+    expect(beginStructured.error?.code).toBe('REQUEST_FAILED');
+    expect(beginStructured.error?.message).toContain('Google / Colab 服务暂时不可用');
+    expect(beginStructured.error?.message).not.toContain('无法分配 L4');
+
+    const result = await connection.callTool({ name: 'studio_colab_complete_login', arguments: { callback_or_code: 'abc' } });
+    expect(result.isError).toBe(true);
+    const structured = result.structuredContent as { error?: { code?: string; message?: string } };
+    expect(structured.error?.code).toBe('LOGIN_EXPIRED');
+    expect(structured.error?.message).toContain('本次登录会话已过期');
+  } finally { await connection.close(); await server.close(); }
+});
+
+it('prevents a delayed checkUv in an older beginLogin from cancelling a newer session', async () => {
+  let releaseFirstCheck!: () => void;
+  let checks = 0;
+  const bridge: ColabBridge = {
+    warmed: true,
+    checkUv: async () => {
+      if (++checks === 1) await new Promise<void>(resolve => { releaseFirstCheck = resolve; });
+      return { available: true, installCommand: 'install' };
+    },
+    run: (async (command: string, payload: Record<string, unknown>) => {
+      if (command === 'auth-url') return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+      return { email, access_token: 'acc-second', refresh_token: 'ref-second', expires_in: 3600, scopes: ['email'] };
+    }) as ColabBridge['run'],
+  };
+  const manager = managerFor(bridge, mockStore());
+
+  const first = manager.beginLogin();
+  await vi.waitFor(() => expect(checks).toBe(1));
+  const second = await manager.beginLogin();
+  releaseFirstCheck();
+  await expect(first).rejects.toThrow('LOGIN_EXPIRED');
+
+  const state = new URL(second.auth_url).searchParams.get('state')!;
+  expect((await fetch(`${second.redirect_uri}?code=ok-second&state=${state}`)).status).toBe(200);
+  const snapshot = await manager.state();
+  expect(snapshot.accounts).toEqual([email]);
+  expect(snapshot.actionable_error).toBeUndefined();
+  expect(snapshot.logs.at(-1)).toBe('login: ok');
+});
+
+it('keeps login successful when post-commit backend status sync fails during LOGIN_REQUIRED recovery', async () => {
+  const store = new StudioStore(temp());
+  const secrets = mockStore();
+  const bridge = mockBridge(async (command, payload) => {
+    if (command === 'auth-url') return { auth_url: 'https://accounts.google.com/?state=' + payload.state, redirect_uri: payload.redirect_uri };
+    return { email, access_token: 'acc-sync', refresh_token: 'ref-sync', expires_in: 3600, scopes: ['email'] };
+  });
+  const manager = new ColabRuntimeManager(store, fetch, secrets, bridge);
+  cleanup.push(() => manager.dispose());
+
+  const failedStart = await manager.start();
+  expect(failedStart.phase).toBe('error');
+  expect(failedStart.actionable_error?.code).toBe('LOGIN_REQUIRED');
+
+  const spy = vi.spyOn(store, 'updateBackendStatus').mockRejectedValueOnce(new Error('registry busy'));
+  try {
+    await manager.beginLogin();
+    await expect(manager.completeLogin('sync-code')).resolves.toEqual({ ok: true });
+  } finally { spy.mockRestore(); }
+
+  expect((await secrets.read()).accounts[email]?.refresh_token).toBe('ref-sync');
+  const snapshot = await manager.state();
+  expect(snapshot.phase).toBe('idle');
+  expect(snapshot.actionable_error).toBeUndefined();
+  expect(snapshot.logs).toContain('login: ok');
+  expect(snapshot.logs).toContain('login: status_sync_failed');
+  expect(snapshot.logs.some(line => line.includes('COLAB_FAILED'))).toBe(false);
+});
