@@ -1,6 +1,6 @@
 # AI Image Studio — Antigravity 可视化 AI 出图工作台
 
-在 **Antigravity** 中像点菜单一样选画风、定比例、写一句中文想法，交给 Agent 自动润色专业英文提示词，并可直连你的 **本地 ComfyUI** 或 **Google Colab** 一键出图与归档作品。
+在 **Antigravity** 中既可以像点菜单一样「傻瓜式一键出图」（选画风、定比例、写一句中文想法，交给 Agent 自动润色英文提示词并直连 **本地 ComfyUI** 或 **Google Colab** 出图归档），也从 **v1.0.0** 起内置了专业级 **ComfyUI 可视化工作流画布**（实时节点进度、潜空间预览、连线编辑与分组管理）。
 
 > [!IMPORTANT]
 > **安装前先了解一件事**：本插件是**可视化工作台**，**本身不自带免费显卡，也不内置大模型文件（`.safetensors`）**。
@@ -18,6 +18,20 @@
 | **① 零显卡马上试（默认）** | 不需要 | 选内置 6 种跨媒介画风 + 写一句中文想法 → 输出专业英文提示词与参数清单，复制到其他生图工具即可用 | ⭐ 10 秒上手 |
 | **② 连接本地 ComfyUI** | 需要本机/局域网已有 ComfyUI | 启用 HTTP 后端并探测连通，直接用内置工作流或导入你自己的 `workflow_api.json` 出图 | ⭐⭐ 2 分钟配通 |
 | **③ Google Colab 云端 GPU（推荐一键直连）** | 不需要本地显卡（需 Colab + Drive） | 面板内一键登录 Google、选 L4/A100/T4/CPU、实时看 CU 余额，走认证 WS 隧道零公网暴露直连 Krea-2 出图（也保留手动 `Krea2-Boot.ipynb` 兜底） | ⭐⭐ 1 分钟配通 |
+
+---
+
+## v1.0.0 新增：ComfyUI 可视化工作流画布（专业模式）
+
+顶部导航新增第 4 个常驻标签页 **「工作流画布」**，零破坏兼容既有画风卡片、角色 LoRA 与多后端体系：
+
+- **实时执行与潜空间预览**：直接运行 / 中断工作流（成品与 `_meta.json` 自动归档到作品画廊），高亮正在执行的节点并显示步数进度条；在节点卡片底部与左下角浮动窗实时显示潜空间预览图（支持本地 HTTP 与 Colab `ws_tunnel`）。
+- **节点连线与参数编辑**：支持双击空白或 `Shift+A` 搜索新增节点、拖拽连线与端口类型校验、右侧检查器改参、节点旁路（Bypass）以及完整撤销 / 重做。
+- **内置模板零破坏适配**：`template` 模板档以只读方式实时展开查看，点击即可一键克隆为可自由编辑的 `comfy_api` 节点图（布局独立存于 `workflow_layouts.json`，不污染注册表与启动预算）。
+- **分组、多选与快捷键**：支持 `Shift+点击` 多选、`Ctrl+G` 建分组（6 色主题、拖动带动成员、`Alt+拖动` 仅移框）、点击画布激活滚轮缩放（不抢页面滚动）及 `?` 快捷键速查表。
+- **PNG / UI JSON 双向互通**：支持从 ComfyUI 成品 `.png` 提取工作流，导入导出标准 `workflow.json` 与 `workflow_api.json`（保留坐标与分组），右上角提供「打开原版 ComfyUI」快捷入口。
+
+👉 详细操作与快捷键见：[工作流画布使用指南（docs/workflow-canvas-guide.md）](docs/workflow-canvas-guide.md)。
 
 ---
 
@@ -100,6 +114,7 @@ npm run setup
 | 文档 | 内容说明 |
 | --- | --- |
 | [docs/getting-started.md](docs/getting-started.md) | **推荐新手首读**：工作原理图、概念图解、3 条路线手把手教程与 FAQ |
+| [docs/workflow-canvas-guide.md](docs/workflow-canvas-guide.md) | **v1.0.0 专业工作流画布指南**：实时预览、节点连线、分组快捷键与 PNG / UI JSON 互通 |
 | [docs/colab-guide.md](docs/colab-guide.md) | Google Colab 远程 GPU 接入详解、安全提醒与费用控制 |
 | [docs/model-sources.md](docs/model-sources.md) | Krea-2 官方权重说明、第三方 LoRA 清单与接入自定义风格/角色 LoRA 步骤 |
 | [docs/prompt-guide.md](docs/prompt-guide.md) | 六段式提示词写法、跨媒介关键词、双角色防串色与 L4 4K 显存调参笔记 |

@@ -163,6 +163,14 @@ export class StudioStore {
     return { registry, remoteInventory, backendStatuses };
   }
 
+  runSerialized<T>(operation: () => Promise<T>): Promise<T> {
+    return this.serial(operation);
+  }
+
+  readRegistryUnlocked(): Promise<Registry> {
+    return readOrSeed(this.registryPath, registrySchema, createDefaultRegistry);
+  }
+
   initialize() {
     return this.serial(() => this.readDocuments());
   }
@@ -184,7 +192,11 @@ export class StudioStore {
     }
   }
 
-  updateRegistry(change: RegistryChange, validate?: RegistryChange): Promise<Registry> {
+  updateRegistry(
+    change: RegistryChange,
+    validate?: RegistryChange,
+    options?: { afterCommit?: (updated: Registry) => Promise<void> },
+  ): Promise<Registry> {
     return this.serial(async () => {
       const { registry, remoteInventory, backendStatuses } = await this.readDocuments();
       const previousBackends = new Map(registry.backends.map((backend) => [backend.id, { ...backend }]));
@@ -209,6 +221,7 @@ export class StudioStore {
       }
       validate?.(updated, inventory, statuses);
       await this.writeRegistry(updated, related);
+      if (options?.afterCommit) await options.afterCommit(updated);
       return updated;
     });
   }

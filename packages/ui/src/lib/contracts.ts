@@ -5,14 +5,35 @@ import type { PreflightResult } from '../../../server/src/preflight.js';
 import type { HttpProbeResult } from '../../../server/src/probe.js';
 import type { CharacterEntry, getGalleryMeta, scanGallery } from '../../../server/src/scanners.js';
 import type {
-  Backend, BackendInventory, BackendStatusEntry, Engine, Registry, Settings, Style, Workflow,
+  Backend, BackendInventory, BackendStatusEntry, ComfyGraph, Engine, NodeMapping, Registry, Settings, Style, Workflow,
 } from '../../../server/src/schema.js';
+import type { CanvasGroup, CanvasGroupColor, CanvasViewport, NodePosition, WorkflowLayout, WorkflowLayoutInput } from '../../../server/src/canvas/layouts.js';
+import type { CanvasConnectionMode, CanvasLivePreview, CanvasPromptError, CanvasStatusSnapshot } from '../../../server/src/canvas/monitor.js';
+import type {
+  NodeCatalogEntry, NodeDefsResponse, NodeSearchResponse, NormalizedInputKind, NormalizedInputSpec, NormalizedNodeDef,
+} from '../../../server/src/canvas/objectInfo.js';
+import type { CanvasRunFile, CanvasRunSummary, InterruptResult } from '../../../server/src/canvas/runner.js';
+import type { ExpandedTemplateMeta, ExpandedTemplateResult } from '../../../server/src/canvas/templateGraph.js';
 import type { ThumbnailBatchResult, ThumbnailResult } from '../../../server/src/thumbnails.js';
 import type { listPresetPacks, mergePresetPack } from '../../../server/src/presets-pack.js';
 
 export type PresetPack = ReturnType<typeof listPresetPacks>[number];
 
-export type { Backend, BackendStatusEntry, Engine, Settings, Style, Workflow, NodeMapping } from '../../../server/src/schema.js';
+export type {
+  Backend, BackendInventory, BackendStatusEntry, ComfyGraph, Engine, NodeMapping, Settings, Style, Workflow,
+  CanvasGroup, CanvasGroupColor, CanvasViewport, NodePosition, WorkflowLayout, WorkflowLayoutInput,
+  CanvasConnectionMode, CanvasLivePreview, CanvasPromptError, CanvasStatusSnapshot,
+  NodeCatalogEntry, NodeDefsResponse, NodeSearchResponse, NormalizedInputKind, NormalizedInputSpec, NormalizedNodeDef,
+  CanvasRunFile, CanvasRunSummary, ExpandedTemplateMeta, ExpandedTemplateResult, InterruptResult,
+};
+export interface CanvasPollResponse extends CanvasStatusSnapshot {
+  recent_runs: CanvasRunSummary[];
+}
+export interface CanvasCharacterInput {
+  name: string;
+  lora_rel: string;
+  strength: number;
+}
 export type { CharacterEntry, PreflightResult, ThumbnailBatchResult, ThumbnailResult };
 export type TemplateWorkflow = Extract<Workflow, { mode: 'template' }>;
 export type ComfyWorkflow = Extract<Workflow, { mode: 'comfy_api' }>;
@@ -96,7 +117,35 @@ export interface StudioTools {
   studio_delete_style: [ById, Deleted];
   studio_save_workflow: [{ workflow: Workflow; overwrite?: boolean }, Saved];
   studio_delete_workflow: [ById, Deleted];
-  studio_get_workflow: [ById, { workflow: Workflow }];
+  studio_get_workflow: [ById, { workflow: Workflow; executable_graph?: ComfyGraph; executable_graph_omitted?: boolean }];
+  studio_canvas_get_layout: [{ workflowId: string }, { workflow_id: string; layout: WorkflowLayout | null }];
+  studio_canvas_save_layout: [{ workflowId: string; layout: WorkflowLayoutInput }, { workflow_id: string; layout: WorkflowLayout }];
+  studio_canvas_expand_template: [
+    { workflowId: string; styleId?: string | null; aspect?: string; characters?: CanvasCharacterInput[]; prompt?: string; seed?: number; enableHires?: boolean },
+    { workflow_id: string } & ExpandedTemplateResult,
+  ];
+  studio_canvas_clone_template: [
+    { workflowId: string; id?: string; name?: string; styleId?: string | null; aspect?: string; characters?: CanvasCharacterInput[]; prompt?: string; seed?: number },
+    { id: string; name: string; workflow: ComfyWorkflow },
+  ];
+  studio_canvas_node_defs: [{ backendId?: string; classTypes: string[]; refresh?: boolean }, NodeDefsResponse];
+  studio_canvas_search_nodes: [{ backendId?: string; query?: string; category?: string; limit?: number; refresh?: boolean }, NodeSearchResponse];
+  studio_canvas_poll_status: [{ backendId?: string }, CanvasPollResponse];
+  studio_canvas_run: [
+    {
+      backendId?: string;
+      workflowId?: string | null;
+      graph: ComfyGraph;
+      nodeMapping?: Partial<NodeMapping>;
+      styleId?: string | null;
+      aspect?: string;
+      characters?: CanvasCharacterInput[];
+      seedMode?: 'as_is' | 'randomize';
+      intentZh?: string;
+    },
+    { run: CanvasRunSummary },
+  ];
+  studio_canvas_interrupt: [{ backendId?: string; promptId?: string; clearPending?: boolean }, InterruptResult];
   studio_inspect_comfy_api: [{ raw_api_json: string }, ComfyInspection];
   studio_import_comfy_api: [Omit<ComfyWorkflow, 'raw_api_json'> & { raw_api_json: string; overwrite: boolean }, Saved];
   studio_save_engine: [{ engine: Engine; overwrite?: boolean }, Saved];

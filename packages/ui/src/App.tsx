@@ -1,4 +1,4 @@
-import { CircleAlert, CircleHelp, Images, Layers3, Palette, SlidersHorizontal, X } from 'lucide-react';
+import { CircleAlert, CircleHelp, Images, Layers3, Palette, SlidersHorizontal, Workflow, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SetStateAction } from 'react';
 import { GuideDrawer } from './components/Onboarding';
@@ -14,6 +14,7 @@ import { buildBackendAction, buildOrder, initialOrder } from './lib/order';
 import type { BackendAction, OrderDraft } from './lib/order';
 import { galleryToOrder, galleryToStyle, reuseNotice } from './lib/recipes';
 import { ThumbnailQueue } from './lib/thumbnails';
+import { CanvasTab } from './tabs/CanvasTab';
 import { CreateTab } from './tabs/CreateTab';
 import { GalleryTab } from './tabs/GalleryTab';
 import { ManageTab } from './tabs/ManageTab';
@@ -22,6 +23,7 @@ const tabs = [
   { id: 'create', label: '创作下单台', icon: <Palette size={17} aria-hidden="true" /> },
   { id: 'manage', label: '画风与工作流管理', icon: <SlidersHorizontal size={17} aria-hidden="true" /> },
   { id: 'gallery', label: '作品画廊', icon: <Images size={17} aria-hidden="true" /> },
+  { id: 'canvas', label: '工作流画布', icon: <Workflow size={17} aria-hidden="true" /> },
 ] as const;
 type Tab = typeof tabs[number]['id'];
 type Order = NonNullable<ReturnType<typeof buildOrder>>;
@@ -101,6 +103,8 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
   const [tab, setTab] = useState<Tab>('create');
   const [manageSection, setManageSection] = useState<ManageSection>('styles');
   const [guideOpen, setGuideOpen] = useState(false);
+  const [canvasDirty, setCanvasDirty] = useState(false);
+  const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
   const [dismissedReadinessBackends, setDismissedReadinessBackends] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<StudioSnapshot>();
   const latest = useRef<StudioSnapshot | undefined>(undefined);
@@ -235,7 +239,7 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
     }
   }
 
-  function changeTab(destination: Tab) {
+  function performChangeTab(destination: Tab) {
     const currentTarget = pendingTabRef.current;
     if (destination === currentTarget) return;
     const fromIndex = tabs.findIndex(({ id }) => id === currentTarget);
@@ -249,7 +253,16 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
     main.current?.scrollTo({ top: 0 });
   }
 
-  function openManage(section: ManageSection, seed: Style | null = null) {
+  function changeTab(destination: Tab) {
+    if (destination === pendingTabRef.current) return;
+    if (pendingTabRef.current === 'canvas' && canvasDirty) {
+      setPendingNav(() => () => { setCanvasDirty(false); performChangeTab(destination); });
+      return;
+    }
+    performChangeTab(destination);
+  }
+
+  function performOpenManage(section: ManageSection, seed: Style | null = null) {
     const currentTarget = pendingTabRef.current;
     const fromIndex = tabs.findIndex(({ id }) => id === currentTarget);
     const toIndex = tabs.findIndex(({ id }) => id === 'manage');
@@ -267,6 +280,14 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
       commit();
     }
     main.current?.scrollTo({ top: 0 });
+  }
+
+  function openManage(section: ManageSection, seed: Style | null = null) {
+    if (pendingTabRef.current === 'canvas' && canvasDirty) {
+      setPendingNav(() => () => { setCanvasDirty(false); performOpenManage(section, seed); });
+      return;
+    }
+    performOpenManage(section, seed);
   }
 
   async function ensureOutputDir() {
@@ -426,6 +447,14 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
           section={manageSection} onSectionChange={setManageSection} ensureOutputDir={ensureOutputDir} />}
         {data && tab === 'gallery' && <GalleryTab registry={data.registry} call={call} queue={queue}
           copy={copy} reuse={reuse} saveStyle={saveStyle} openOriginal={openOriginal} openManage={openManage} />}
+        {snapshot && tab === 'canvas' && <CanvasTab data={snapshot.data} draft={draft ?? initialOrder(snapshot.data.registry)}
+          call={call} queue={queue} copy={copy} global={host.actions.surface === 'global'}
+          backendChanging={backendChanging} refreshing={refreshing} retryBootstrap={retryBootstrap}
+          saveSettings={saveSettings}
+          saveBackend={(backend, message = '已保存 Colab 设置。') => persist(() => call('studio_save_backend', { backend, overwrite: true }), message)}
+          probeBackend={probeBackend} openLaunchPage={openLaunchPage} onBackendAction={onBackendAction}
+          persist={persist} notify={notify} openOriginal={openOriginal}
+          openGallery={() => changeTab('gallery')} openManage={openManage} onDirtyChange={setCanvasDirty} />}
       </div>
     </main>
     {guidePresence.present && <GuideDrawer
@@ -445,6 +474,17 @@ function Studio({ host, call }: { host: StudioHost; call: StudioClient }) {
       <Field label="宿主限制了剪贴板写入，请复制以下内容。">
         <textarea className="code-input" readOnly rows={10} value={copyPresence.present} autoFocus onFocus={(event) => event.currentTarget.select()} />
       </Field>
+    </Dialog>}
+    {pendingNav && <Dialog title="工作流画布有未保存的修改" onClose={() => setPendingNav(null)}>
+      <p>离开工作流画布将放弃尚未保存的节点参数修改，确定继续吗？</p>
+      <div className="button-row">
+        <button type="button" className="button" onClick={() => setPendingNav(null)}>留下继续编辑</button>
+        <button type="button" className="button danger" onClick={() => {
+          const action = pendingNav;
+          setPendingNav(null);
+          action();
+        }}>放弃修改并离开</button>
+      </div>
     </Dialog>}
   </div>;
 }

@@ -9,8 +9,8 @@ import type { ComfyInspection, ComfyWorkflow, NodeMapping, StudioRegistry, Studi
 
 type ImportArgs = StudioTools['studio_import_comfy_api'][0];
 
-export function ComfyImport({ call, registry, existing, onSave, onClose, closing }: {
-  call: StudioClient; registry: StudioRegistry; existing?: ComfyWorkflow; onSave: (value: ImportArgs) => Promise<void>; onClose: () => void; closing?: boolean;
+export function ComfyImport({ call, registry, existing, allowEditId, onSave, onClose, closing }: {
+  call: StudioClient; registry: StudioRegistry; existing?: ComfyWorkflow; allowEditId?: boolean; onSave: (value: ImportArgs) => Promise<void>; onClose: () => void; closing?: boolean;
 }) {
   const [raw, setRaw] = useState(() => existing ? JSON.stringify(existing.raw_api_json, null, 2) : '');
   const [id, setId] = useState(existing?.id ?? '');
@@ -84,7 +84,7 @@ export function ComfyImport({ call, registry, existing, onSave, onClose, closing
 
   return <Dialog title={existing ? '检查与编辑 ComfyUI 工作流' : '导入 ComfyUI workflow_api.json'} closing={closing} onClose={() => { if (!busy) onClose(); }}>
     <EditorForm busy={busy} error={error} onCancel={onClose} onSubmit={() => void save()} saveLabel={existing ? '保存映射' : '导入工作流'}>
-      <IdentityFields id={id} name={name} locked={Boolean(existing)} onChange={(patch) => {
+      <IdentityFields id={id} name={name} locked={Boolean(existing) && !allowEditId} onChange={(patch) => {
         if ('name' in patch) setName(patch.name);
         else { setId(patch.id); setOverwrite(false); }
       }} />

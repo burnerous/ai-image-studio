@@ -139,6 +139,9 @@ it('deploys via setup and runs the relocated MCP bundle with its own app, covers
       'studio_import_comfy_api', 'studio_list_gallery', 'studio_get_gallery_meta', 'studio_update_settings',
       'update_backend_status', 'studio_probe_backend', 'studio_preflight_backend',
       'studio_list_preset_packs', 'studio_install_preset_pack', 'studio_ensure_output_dir',
+      'studio_canvas_get_layout', 'studio_canvas_save_layout', 'studio_canvas_expand_template',
+      'studio_canvas_clone_template', 'studio_canvas_node_defs', 'studio_canvas_search_nodes', 'studio_canvas_poll_status',
+      'studio_canvas_run', 'studio_canvas_interrupt',
     ].sort());
     expect(tools.find(({ name }) => name === 'open_studio')).toMatchObject({
       _meta: {

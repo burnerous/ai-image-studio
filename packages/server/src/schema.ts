@@ -103,7 +103,8 @@ export const comfyGraphSchema = z.record(tokenSchema, comfyNodeSchema)
   .refine((graph) => Object.keys(graph).length > 0, 'Expected a nonempty ComfyUI API graph');
 
 export function linkedComfyNode(value: unknown): string | undefined {
-  if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== 'string' || !Number.isInteger(value[1])) return undefined;
+  if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== 'string'
+      || !Number.isSafeInteger(value[1]) || value[1] < 0 || value[1] > 1024) return undefined;
   return value[0];
 }
 

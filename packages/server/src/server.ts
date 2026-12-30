@@ -7,6 +7,14 @@ import { z } from 'zod';
 import { assertSafeComfySeeds, hasUnsafeComfySeeds, inspectComfyApi, parseComfyApi } from './comfy.js';
 import { emptyBackendInventory } from './defaults.js';
 import { StudioError } from './errors.js';
+import { parseHttpUrl } from './httpUrl.js';
+import { compileGraphForExecution, hasBypassedNodes } from './canvas/bypass.js';
+import { WorkflowLayoutStore, workflowLayoutInputSchema } from './canvas/layouts.js';
+import { ComfyMonitorManager } from './canvas/monitor.js';
+import type { MonitorTarget, WebSocketLike } from './canvas/monitor.js';
+import { ObjectInfoCache } from './canvas/objectInfo.js';
+import { CanvasRunManager } from './canvas/runner.js';
+import { buildClonedComfyWorkflow, expandTemplateWorkflow } from './canvas/templateGraph.js';
 import { listPresetPacks, mergePresetPack } from './presets-pack.js';
 import { fitInventoryToBudget, mergeWithPreviousInventory, preflightComfyBackend } from './preflight.js';
 import { probeHttpBackend } from './probe.js';
@@ -38,6 +46,7 @@ export interface StudioServerOptions {
   assetsDir?: string;
   fetchImpl?: typeof fetch;
   colabBridge?: ColabBridge;
+  webSocketFactory?: (url: string) => WebSocketLike;
 }
 
 function boundedError(message: string): string {
@@ -197,14 +206,21 @@ async function getAppHtml(serverDir: string, appHtmlPath?: string): Promise<stri
 export async function createStudioServer(options: StudioServerOptions = {}): Promise<McpServer> {
   const store = new StudioStore(options.dataDir ?? resolveDataDir());
   await store.initialize();
+  const layoutStore = new WorkflowLayoutStore(store.dataDir, (op) => store.runSerialized(op));
+  const objectInfo = new ObjectInfoCache(options.fetchImpl);
+  const monitor = new ComfyMonitorManager({ fetchImpl: options.fetchImpl, webSocketFactory: options.webSocketFactory });
+  const runner = new CanvasRunManager(monitor, options.fetchImpl);
   const thumbnails = new ThumbnailService(store.dataDir);
-  const server = new McpServer({ name: 'ai-image-studio', version: '0.4.1' });
+  const server = new McpServer({ name: 'ai-image-studio', version: '1.0.0' });
   const colab = new ColabRuntimeManager(store, options.fetchImpl, undefined, options.colabBridge);
   const colabInventories = new Map<string, { endpoint: string; inventory: BackendInventory }>();
   const liveRemoteInventory = (registry: Registry, inventory: RemoteInventory) =>
     scopeColabInventory(registry.backends, colab.activeEndpoints(registry.backends), colabInventories, inventory);
   server.server.onclose = () => {
     colabInventories.clear();
+    runner.dispose();
+    monitor.dispose();
+    objectInfo.clear();
     return colab.dispose();
   };
   const serverDir = options.serverDir ?? dirname(fileURLToPath(import.meta.url));
@@ -595,11 +611,24 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
     ({ style, overwrite }) => save((registry) => registry.styles, style, overwrite));
   tool('studio_delete_style', 'Processed the style deletion.', byId, ({ id }) => remove((registry) => registry.styles, id));
   tool('studio_save_workflow', 'Saved the Studio workflow.', z.object({ workflow: workflowSchema, overwrite: overwriteExisting }), ({ workflow, overwrite }) => {
-    if (workflow.mode === 'comfy_api') assertSafeComfySeeds(workflow.raw_api_json, undefined, undefined, workflow.node_mapping);
+    if (workflow.mode === 'comfy_api') {
+      assertSafeComfySeeds(workflow.raw_api_json, undefined, undefined, workflow.node_mapping);
+      if (hasBypassedNodes(workflow.raw_api_json)) {
+        compileGraphForExecution(workflow.raw_api_json);
+      }
+    }
     checkWorkflowBudget(workflow);
     return save((registry) => registry.workflows, workflow, overwrite);
   });
-  tool('studio_delete_workflow', 'Processed the workflow deletion.', byId, ({ id }) => remove((registry) => registry.workflows, id));
+  tool('studio_delete_workflow', 'Processed the workflow deletion.', byId, async ({ id }) => {
+    let deleted = false;
+    await store.updateRegistry(
+      (registry) => { deleted = deleteRecord(registry.workflows, id); },
+      undefined,
+      { afterCommit: async () => { if (deleted) await layoutStore.deleteUnlocked(id).catch(() => undefined); } },
+    );
+    return { id, deleted };
+  });
   tool('studio_get_workflow', WORKFLOW_DESCRIPTION, byId, async ({ id }) => {
     const { registry } = await store.initialize();
     const workflow = registry.workflows.find((entry) => entry.id === id);
@@ -611,6 +640,21 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
       }
     }
     checkWorkflowBudget(workflow);
+    if (workflow.mode === 'comfy_api' && hasBypassedNodes(workflow.raw_api_json)) {
+      try {
+        const compiled = compileGraphForExecution(workflow.raw_api_json);
+        const withExec = { workflow, executable_graph: compiled.graph };
+        if (resultBytes(JSON.stringify(withExec), withExec) < RESULT_LIMIT) {
+          return withExec;
+        }
+      } catch {
+        // Fall through to omission envelope check below.
+      }
+      const omitted = { workflow, executable_graph_omitted: true };
+      if (resultBytes(JSON.stringify(omitted), omitted) < RESULT_LIMIT || resultBytes(WORKFLOW_DESCRIPTION, omitted) < RESULT_LIMIT) {
+        return omitted;
+      }
+    }
     return { workflow };
   }, null, RESULT_LIMIT, 'json');
   tool('studio_save_engine', 'Saved the Studio engine.', z.object({ engine: engineSchema, overwrite: overwriteExisting }),
@@ -639,6 +683,9 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   }), async ({ overwrite, ...workflow }) => {
     const raw_api_json = parseComfyApi(workflow.raw_api_json, workflow.node_mapping);
     const normalized = workflowSchema.parse({ ...workflow, mode: 'comfy_api', raw_api_json });
+    if (normalized.mode === 'comfy_api' && hasBypassedNodes(normalized.raw_api_json)) {
+      compileGraphForExecution(normalized.raw_api_json);
+    }
     checkWorkflowBudget(normalized);
     return save((registry) => registry.workflows, normalized, overwrite, 'workflow_conflict');
   });
@@ -654,6 +701,210 @@ export async function createStudioServer(options: StudioServerOptions = {}): Pro
   tool('studio_update_settings', 'Updated the Studio settings.', z.object({ settings: settingsPatchSchema }), async ({ settings }) => {
     const updated = await store.updateRegistry((registry) => { Object.assign(registry.settings, settings); }, checkRegistryBudget);
     return { settings: updated.settings };
+  });
+
+  function resolveCanvasTarget(registry: Registry, backendId?: string): { target: MonitorTarget | null; reason?: string } {
+    const backend = getBackend(registry, backendId);
+    if (!backend.enabled) return { target: null, reason: '当前后端已停用，画布处于离线编辑模式。' };
+    if (backend.type === 'http_comfy') {
+      const parsed = parseHttpUrl(backend.base_url);
+      if (!parsed || parsed.hostname.toLowerCase().endsWith('.invalid')) {
+        return { target: null, reason: '尚未填写实际 ComfyUI 服务地址，画布处于离线编辑模式。' };
+      }
+      return { target: { backendId: backend.id, baseUrl: parsed.href, mode: 'websocket' } };
+    }
+    if (backend.type === 'colab_direct') {
+      const endpoint = colab.activeEndpoints([backend])[backend.id];
+      if (!endpoint) return { target: null, reason: 'Colab 运行时未启动，请先点击「一键启动」。' };
+      const mode = backend.transport === 'cloudflared' ? 'websocket' : 'queue_polling';
+      return { target: { backendId: backend.id, baseUrl: endpoint, mode } };
+    }
+    return { target: null, reason: '当前后端不是 ComfyUI 类型，画布处于离线预览/编辑模式。' };
+  }
+
+  const canvasCharacterSchema = z.object({
+    name: nameSchema,
+    lora_rel: pathSchema,
+    strength: z.number().finite().min(0).max(2),
+  });
+
+  tool('studio_canvas_get_layout', 'Read saved node layout coordinates.', z.object({ workflowId: idSchema }), async ({ workflowId }) => {
+    return { workflow_id: workflowId, layout: await layoutStore.get(workflowId) };
+  });
+
+  tool('studio_canvas_save_layout', 'Saved node layout coordinates.', z.object({
+    workflowId: idSchema,
+    layout: workflowLayoutInputSchema,
+  }), async ({ workflowId, layout }) => {
+    return store.runSerialized(async () => {
+      const registry = await store.readRegistryUnlocked();
+      if (!registry.workflows.some((item) => item.id === workflowId)) {
+        throw new StudioError('unknown_workflow', `工作流 ${workflowId} 不存在，无法保存布局。`);
+      }
+      return { workflow_id: workflowId, layout: await layoutStore.saveUnlocked(workflowId, layout) };
+    });
+  });
+
+  tool('studio_canvas_expand_template', 'Expanded a template workflow into a ComfyUI API graph.', z.object({
+    workflowId: idSchema,
+    styleId: idSchema.nullable().optional(),
+    aspect: z.string().max(32).optional(),
+    characters: z.array(canvasCharacterSchema).max(8).optional(),
+    prompt: z.string().max(16_000).optional(),
+    seed: z.int().nonnegative().optional(),
+    enableHires: z.boolean().optional(),
+  }), async ({ workflowId, styleId, aspect, characters, prompt, seed, enableHires }) => {
+    const { registry } = await store.initialize();
+    const workflow = registry.workflows.find((item) => item.id === workflowId);
+    if (!workflow) throw new StudioError('unknown_workflow', `未找到工作流 ${workflowId}。`);
+    if (workflow.mode !== 'template') throw new StudioError('not_template_workflow', '只有模板工作流需要展开。');
+    const engine = registry.engines.find((item) => item.id === workflow.engine_id);
+    if (!engine) throw new StudioError('unknown_engine', `未找到底模引擎 ${workflow.engine_id}。`);
+    const style = styleId ? registry.styles.find((item) => item.id === styleId) : undefined;
+    const expanded = expandTemplateWorkflow(workflow, engine, { style, aspect, characters, prompt, seed, enableHires });
+    return { workflow_id: workflowId, ...expanded };
+  });
+
+  tool('studio_canvas_clone_template', 'Cloned a template workflow into an editable ComfyUI API workflow.', z.object({
+    workflowId: idSchema,
+    id: idSchema.optional(),
+    name: nameSchema.optional(),
+    styleId: idSchema.nullable().optional(),
+    aspect: z.string().max(32).optional(),
+    characters: z.array(canvasCharacterSchema).max(8).optional(),
+    prompt: z.string().max(16_000).optional(),
+    seed: z.int().nonnegative().optional(),
+  }), async ({ workflowId, id, name, styleId, aspect, characters, prompt, seed }) => {
+    let created!: Extract<Workflow, { mode: 'comfy_api' }>;
+    await store.updateRegistry((registry) => {
+      const style = styleId ? registry.styles.find((item) => item.id === styleId) : undefined;
+      created = buildClonedComfyWorkflow(registry, workflowId, { id, name, style, aspect, characters, prompt, seed });
+      assertSafeComfySeeds(created.raw_api_json, undefined, undefined, created.node_mapping);
+      checkWorkflowBudget(created);
+      registry.workflows.push(created);
+    }, checkRegistryBudget);
+    return { id: created.id, name: created.name, workflow: created };
+  });
+
+  tool('studio_canvas_node_defs', 'Fetched normalized ComfyUI node definitions.', z.object({
+    backendId: idSchema.optional(),
+    classTypes: z.array(nameSchema).max(48),
+    refresh: z.boolean().optional(),
+  }), async ({ backendId, classTypes, refresh }) => {
+    const { registry } = await store.initialize();
+    const { target, reason } = resolveCanvasTarget(registry, backendId);
+    if (!target) {
+      const res = await objectInfo.fetchDefs({ backendId: registry.settings.active_backend_id, baseUrl: '', classTypes });
+      return { ...res, reason: reason ?? res.reason };
+    }
+    const res = await objectInfo.fetchDefs({ backendId: target.backendId, baseUrl: target.baseUrl, classTypes, refresh });
+    return { ...res };
+  });
+
+  tool('studio_canvas_search_nodes', 'Searched ComfyUI node catalog with offline core fallback.', z.object({
+    backendId: idSchema.optional(),
+    query: z.string().max(128).optional(),
+    category: z.string().max(128).optional(),
+    limit: z.int().min(1).max(80).default(40),
+    refresh: z.boolean().optional(),
+  }), async ({ backendId, query, category, limit, refresh }) => {
+    const { registry } = await store.initialize();
+    const backend = getBackend(registry, backendId);
+    const { target, reason } = resolveCanvasTarget(registry, backend.id);
+    const res = await objectInfo.searchNodes({
+      backendId: target?.backendId ?? backend.id,
+      baseUrl: target?.baseUrl ?? '',
+      query,
+      category,
+      limit,
+      refresh,
+    });
+    return { ...res, ...(target ? {} : reason ? { reason } : {}) };
+  });
+
+  tool('studio_canvas_poll_status', 'Read live ComfyUI execution status.', z.object({
+    backendId: idSchema.optional(),
+  }), async ({ backendId }) => {
+    const { registry } = await store.initialize();
+    const backend = getBackend(registry, backendId);
+    const { target, reason } = resolveCanvasTarget(registry, backend.id);
+    const snapshot = await monitor.poll(target, reason);
+    let payload: Record<string, unknown> = { ...snapshot, backend_id: backend.id, recent_runs: runner.recentRuns(backend.id) };
+    if (resultBytes('Read live ComfyUI execution status.', payload) >= RESULT_LIMIT - 8_192) {
+      payload = { ...payload, running_graph: null, running_graph_omitted: true };
+    }
+    if (resultBytes('Read live ComfyUI execution status.', payload) >= RESULT_LIMIT - 8_192) {
+      payload = { ...payload, preview: null };
+    }
+    if (resultBytes('Read live ComfyUI execution status.', payload) >= RESULT_LIMIT - 8_192) {
+      payload = { ...payload, cached_nodes: [], executed_nodes: [], recent_runs: [] };
+    }
+    if (resultBytes('Read live ComfyUI execution status.', payload) >= RESULT_LIMIT - 8_192) {
+      payload = {
+        backend_id: backend.id,
+        connection_mode: snapshot.connection_mode,
+        connected: snapshot.connected,
+        queue_running_count: snapshot.queue_running_count,
+        queue_pending_count: snapshot.queue_pending_count,
+        running_prompt_id: null,
+        running_graph: null,
+        running_graph_omitted: true,
+        executing_node_id: null,
+        progress: null,
+        cached_nodes: [],
+        executed_nodes: [],
+        error: null,
+        recent_runs: [],
+        updated_at: snapshot.updated_at,
+        reason: '状态载荷超出传输上限，已降级显示。',
+      };
+    }
+    return payload;
+  });
+
+  tool('studio_canvas_run', 'Submitted a ComfyUI workflow run directly from the canvas.', z.object({
+    backendId: idSchema.optional(),
+    workflowId: idSchema.nullable().optional(),
+    graph: comfyGraphSchema,
+    nodeMapping: nodeMappingSchema.partial().optional(),
+    styleId: idSchema.nullable().optional(),
+    aspect: z.string().max(32).optional(),
+    characters: z.array(canvasCharacterSchema).max(8).optional(),
+    seedMode: z.enum(['as_is', 'randomize']).default('randomize'),
+    intentZh: z.string().max(256).optional(),
+  }), async ({ backendId, workflowId, graph, nodeMapping, styleId, aspect, characters, seedMode, intentZh }) => {
+    const { registry } = await store.initialize();
+    if (backendId !== undefined) assertActiveBackend(registry, backendId);
+    const { target, reason } = resolveCanvasTarget(registry, backendId);
+    if (!target) throw new StudioError('backend_unavailable', reason ?? '当前后端不支持直接运行 ComfyUI 工作流。');
+    const run = await runner.submitRun({
+      backendId: target.backendId,
+      baseUrl: target.baseUrl,
+      clientId: monitor.getClientId(target.backendId),
+      registry,
+      graph,
+      nodeMapping,
+      workflowId,
+      styleId,
+      aspect,
+      characters,
+      seedMode,
+      intentZh,
+    });
+    return { run };
+  });
+
+  tool('studio_canvas_interrupt', 'Interrupted the running ComfyUI task or cleared queue entries.', z.object({
+    backendId: idSchema.optional(),
+    promptId: z.string().min(1).max(128).optional(),
+    clearPending: z.boolean().optional(),
+  }), async ({ backendId, promptId, clearPending }) => {
+    const { registry } = await store.initialize();
+    if (backendId !== undefined) assertActiveBackend(registry, backendId);
+    const { target, reason } = resolveCanvasTarget(registry, backendId);
+    if (!target) throw new StudioError('backend_unavailable', reason ?? '当前后端不可用。');
+    const res = await runner.interrupt({ backendId: target.backendId, baseUrl: target.baseUrl }, { promptId, clearPending });
+    return { ...res };
   });
 
   return server;
